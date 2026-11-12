@@ -1,0 +1,238 @@
+"""Comprehensive pytest suite for MangaIRO-Studio (Stages 1 to 6)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from mangairo_studio.cli import generate_synthetic_manga_spread_pair, run_demo_pipeline
+from mangairo_studio.stage1_ingest import (
+    compute_page_aspect_ratio,
+    descreen_halftone_fft,
+    detect_and_stitch_double_spread,
+    extract_pdf_pages,
+    split_stitched_spread,
+)
+from mangairo_studio.stage2_masks import (
+    BoundingBox,
+    compute_panel_background_mask,
+    compute_sfx_halo_masks,
+    flood_fill_speech_bubble_mask,
+    sort_panels_r2l_reading_order,
+)
+from mangairo_studio.stage3_reid import (
+    CharacterMemoryBank,
+    compute_crop_quality_heuristic,
+    compute_reid_fusion_score,
+    is_official_color_page,
+    update_ema_centroid,
+)
+from mangairo_studio.stage4_colorize import (
+    PanelJob,
+    TwoPhaseVRAMManager,
+    apply_reinhard_scene_illuminant_transfer,
+    assign_resolution_bucket,
+    compute_multidiffusion_tiles,
+    group_panels_into_batches,
+    route_panel_colorizer_path,
+)
+from mangairo_studio.stage5_composite import (
+    composite_zero_bleed_page,
+    compute_mean_bubble_chroma,
+    fuse_luminance_line_art,
+)
+from mangairo_studio.stage6_pdf import (
+    ChapterBookmark,
+    assemble_lossless_r2l_manga_pdf,
+    verify_manga_pdf_metadata,
+)
+
+
+def test_stage1_double_spread_stitch_and_split_roundtrip() -> None:
+    page_r, page_l, _ = generate_synthetic_manga_spread_pair(height=360, width=250)
+    assert 0.64 <= compute_page_aspect_ratio(page_r) <= 0.75
+
+    canvases, metas = detect_and_stitch_double_spread(page_r, page_l, 0, 1)
+    assert len(canvases) == 1
+    assert metas[0].is_stitched_spread is True
+    assert metas[0].border_white_ratio < 0.08
+    assert metas[0].border_correlation > 0.65
+    assert 1.28 <= metas[0].aspect_ratio <= 1.50
+
+    rec_r, rec_l = split_stitched_spread(canvases[0], metas[0])
+    assert np.array_equal(rec_r, page_r)
+    assert np.array_equal(rec_l, page_l)
+
+
+def test_stage1_separate_pages_with_white_gutter_do_not_stitch() -> None:
+    page_r = np.full((360, 250), 250, dtype=np.uint8)
+    page_l = np.full((360, 250), 250, dtype=np.uint8)
+    canvases, metas = detect_and_stitch_double_spread(page_r, page_l, 0, 1)
+    assert len(canvases) == 2
+    assert metas[0].is_stitched_spread is False
+    assert metas[1].is_stitched_spread is False
+
+
+def test_stage1_descreen_halftone_fft_reduces_periodic_variance() -> None:
+    yy, xx = np.mgrid[0:128, 0:128]
+    halftone = (150.0 + 45.0 * np.sin(2.0 * np.pi * yy / 5.0) * np.sin(2.0 * np.pi * xx / 5.0)).astype(
+        np.uint8
+    )
+    halftone[60:68, 20:108] = 15  # Dark ink stroke
+    shade, line = descreen_halftone_fft(halftone)
+    assert shade.shape == halftone.shape
+    assert line.shape == halftone.shape
+    # Periodic high-frequency variance in non-ink area should drop significantly
+    assert float(np.std(shade[:50, :50])) < float(np.std(halftone[:50, :50]))
+    # Dark ink stroke must remain dark in line map
+    assert float(np.mean(line[62:66, 30:90])) <= 20.0
+
+
+def test_stage2_r2l_panel_order_and_mask_algebra() -> None:
+    p_top_left = BoundingBox(10, 10, 110, 100)
+    p_top_right = BoundingBox(120, 12, 230, 98)
+    p_bottom = BoundingBox(10, 120, 230, 220)
+    ordered = sort_panels_r2l_reading_order([p_bottom, p_top_left, p_top_right])
+    assert ordered == [p_top_right, p_top_left, p_bottom]
+
+    panel_mask = np.ones((64, 64), dtype=np.uint8)
+    bubble_mask = np.zeros((64, 64), dtype=np.uint8)
+    bubble_mask[10:25, 10:25] = 1
+    char_mask = np.zeros((64, 64), dtype=np.uint8)
+    char_mask[18:45, 18:45] = 1
+
+    bg_mask, clean_chars = compute_panel_background_mask(panel_mask, bubble_mask, [char_mask])
+    # Character mask must exclude overlapping speech bubble pixels
+    assert int(np.sum(clean_chars[0] & bubble_mask)) == 0
+    # Background, bubble, and clean character masks must partition the panel cleanly
+    assert int(np.sum(bg_mask & bubble_mask)) == 0
+    assert int(np.sum(bg_mask & clean_chars[0])) == 0
+    assert np.array_equal(bg_mask | bubble_mask | clean_chars[0], panel_mask)
+
+    sfx = np.zeros((32, 32), dtype=np.uint8)
+    sfx[16, 16] = 1
+    dilated_sfx, halo = compute_sfx_halo_masks(sfx, dilation_px=3, halo_px=4)
+    assert int(np.sum(dilated_sfx & halo)) == 0
+    assert int(np.sum(halo)) > int(np.sum(dilated_sfx))
+
+
+def test_stage3_reid_math_chibi_fallback_and_ema() -> None:
+    rng = np.random.default_rng(7)
+    v_m = rng.normal(size=256).astype(np.float32)
+    v_d = rng.normal(size=768).astype(np.float32)
+    v_f = rng.normal(size=512).astype(np.float32)
+
+    score_exact, thresh_std = compute_reid_fusion_score(v_m, v_d, v_f, v_m, v_d, v_f, has_face=True)
+    assert np.isclose(score_exact, 1.0, atol=1e-5)
+    assert np.isclose(thresh_std, 0.78)
+
+    # Simulate Chibi / SD deformation where Magi + DINOv2 moderately match (~0.68) and face is opposite
+    v_m_chibi = 0.68 * v_m + 0.73 * rng.normal(size=256).astype(np.float32)
+    v_d_chibi = 0.68 * v_d + 0.73 * rng.normal(size=768).astype(np.float32)
+    score_no_fallback, thresh_hi = compute_reid_fusion_score(
+        v_m_chibi, v_d_chibi, -v_f, v_m, v_d, v_f, has_face=True, is_chibi_or_speaker_linked=False
+    )
+    assert score_no_fallback < thresh_hi  # Fails standard 0.78 threshold
+
+    score_chibi, thresh_chibi = compute_reid_fusion_score(
+        v_m_chibi, v_d_chibi, -v_f, v_m, v_d, v_f, has_face=True, is_chibi_or_speaker_linked=True
+    )
+    assert np.isclose(thresh_chibi, 0.52)
+    assert score_chibi >= thresh_chibi  # Succeeds with Chibi speaker-graph fallback!
+
+    updated = update_ema_centroid(v_m, -v_m, alpha=0.10)
+    assert np.isclose(np.linalg.norm(updated), 1.0, atol=1e-5)
+
+    # Crop quality heuristic & official color page detection
+    crop = np.zeros((32, 32), dtype=np.uint8)
+    crop[::2, ::2] = 250
+    cmask = np.ones((32, 32), dtype=np.uint8)
+    q_no_face = compute_crop_quality_heuristic(crop, cmask, has_frontal_face=False)
+    q_face = compute_crop_quality_heuristic(crop, cmask, has_frontal_face=True)
+    assert np.isclose(q_face, 1.5 * q_no_face)
+
+    color_cover = np.zeros((32, 32, 3), dtype=np.uint8)
+    color_cover[..., 0] = 240
+    color_cover[..., 1] = 40
+    color_cover[..., 2] = 60
+    bw_page = np.full((32, 32, 3), 180, dtype=np.uint8)
+    assert is_official_color_page(color_cover) is True
+    assert is_official_color_page(bw_page) is False
+
+
+def test_stage4_vram_phases_buckets_and_reinhard_transfer() -> None:
+    mgr = TwoPhaseVRAMManager()
+    mgr.start_phase1_perception()
+    assert mgr.active_phase == "phase1_perception"
+    mgr.start_phase2_colorization()
+    assert mgr.active_phase == "phase2_colorization"
+    mgr.teardown_active_phase()
+    assert mgr.active_phase == "idle" and len(mgr.loaded_models) == 0
+
+    assert assign_resolution_bucket(480, 500) == "small_512x512"
+    assert assign_resolution_bucket(512, 768) == "medium_512x768"
+    assert assign_resolution_bucket(1024, 1024) == "large_1024x1024"
+
+    jobs = [PanelJob(f"p_{i}", 400, 400, num_characters=1) for i in range(5)]
+    jobs.append(PanelJob("p_crowd", 1024, 1024, num_characters=4))
+    batched = group_panels_into_batches(jobs)
+    assert len(batched["small_512x512"]) == 2  # 4 + 1 (max B=4)
+    assert route_panel_colorizer_path(jobs[0]) == "path_a_manganinja_dacon"
+    assert route_panel_colorizer_path(jobs[-1]) == "path_b_sdxl_regional"
+
+    tiles = compute_multidiffusion_tiles(1536, 2048, tile_px=1024, overlap_px=256)
+    assert len(tiles) >= 4
+
+    anchor = np.full((32, 32, 3), [220, 140, 80], dtype=np.uint8)
+    panel = np.full((32, 32, 3), [90, 150, 220], dtype=np.uint8)
+    mask = np.ones((32, 32), dtype=np.uint8)
+    aligned = apply_reinhard_scene_illuminant_transfer(panel, anchor, mask, mask, blend_weight=0.35)
+    # Red channel warmth should shift toward anchor
+    assert float(aligned[..., 0].mean()) > float(panel[..., 0].mean())
+
+
+def test_stage5_zero_chroma_bleed_and_stage6_r2l_pdf(tmp_path: Path) -> None:
+    page_r, _, seed = generate_synthetic_manga_spread_pair(height=240, width=180)
+    bubble_mask = flood_fill_speech_bubble_mask(page_r, [seed])
+    assert int(np.sum(bubble_mask)) > 100
+
+    _, line_map = descreen_halftone_fft(page_r)
+    saturated_color = np.full((240, 180, 3), [240, 50, 120], dtype=np.uint8)
+    fused = fuse_luminance_line_art(saturated_color, line_map, gamma=1.15)
+    final_page = composite_zero_bleed_page(page_r, fused, bubble_mask)
+
+    # Mean CIE L*a*b* chroma inside speech bubble MUST be strictly 0.00
+    assert compute_mean_bubble_chroma(final_page, bubble_mask) == 0.0
+    # Outside bubble must retain color saturation
+    outside_mask = 1 - bubble_mask
+    assert compute_mean_bubble_chroma(final_page, outside_mask) > 15.0
+
+    pdf_path = tmp_path / "test_r2l.pdf"
+    assemble_lossless_r2l_manga_pdf(
+        [final_page],
+        pdf_path,
+        dpi=300,
+        bookmarks=[ChapterBookmark("Chapter 1", 0)],
+    )
+    meta = verify_manga_pdf_metadata(pdf_path)
+    assert meta["num_pages"] == 1
+    assert meta["direction"] == "/R2L"
+    assert meta["page_layout"] == "/TwoPageRight"
+    assert meta["bookmarks"] == ["Chapter 1"]
+
+    extracted = extract_pdf_pages(pdf_path)
+    assert len(extracted) == 1
+    assert np.array_equal(extracted[0], final_page)
+
+
+def test_end_to_end_cli_demo_pipeline(tmp_path: Path) -> None:
+    report = run_demo_pipeline(tmp_path)
+    assert report["spread_stitched"] is True
+    assert report["reid_chibi_fallback_hit"] is True
+    assert report["mean_bubble_chroma_cab"] == 0.0
+    pdf_ver = report["pdf_verification"]
+    assert isinstance(pdf_ver, dict)
+    assert pdf_ver["direction"] == "/R2L"
+    assert pdf_ver["page_layout"] == "/TwoPageRight"
+    assert pdf_ver["num_pages"] == 2

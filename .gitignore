@@ -1,0 +1,30 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.uv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Model weights, caches & large manga volumes (>20GB)
+checkpoints/
+weights/
+models/
+cache/
+output/
+artifacts/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.engine
+*.trt
+*.cbz
+*.pdf
+!07_MangaIRO_Studio_Specification.md
