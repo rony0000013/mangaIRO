@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import img2pdf
 import numpy as np
@@ -25,21 +25,13 @@ class ChapterBookmark:
 
 
 def assemble_lossless_r2l_manga_pdf(
-    pages_rgb: List[np.ndarray],
+    pages_rgb: Sequence[Union[np.ndarray, Path, str]],
     output_pdf_path: Path,
     dpi: int = 300,
     bookmarks: Optional[List[ChapterBookmark]] = None,
     two_page_right_layout: bool = True,
 ) -> Path:
-    """Losslessly wrap sRGB pages into a right-to-left (`/R2L`) bookmarked print-ready PDF.
-
-    1. Saves each page as an uncompressed/lossless 8-bit sRGB PNG with embedded `(dpi, dpi)` metadata.
-    2. Wraps the raw PNG streams via `img2pdf` at fixed `(dpi, dpi)` layout with zero re-compression.
-    3. Opens the container in `pikepdf` and sets:
-       - `/ViewerPreferences`: `{"/Direction": pikepdf.Name("/R2L")}`
-       - `/PageLayout`: `pikepdf.Name("/TwoPageRight")`
-       - `/Outlines`: Hierarchical chapter & spread bookmarks.
-    """
+    """Losslessly wrap sRGB pages (arrays or PNG file paths) into a right-to-left (`/R2L`) PDF."""
     if not pages_rgb:
         raise ValueError("pages_rgb must contain at least one page image.")
 
@@ -49,10 +41,14 @@ def assemble_lossless_r2l_manga_pdf(
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         png_paths: List[str] = []
-        for idx, arr in enumerate(pages_rgb):
+        for idx, item in enumerate(pages_rgb):
             png_path = tmp_dir / f"page_{idx:04d}.png"
-            pil_img = Image.fromarray(np.asarray(arr, dtype=np.uint8), mode="RGB")
-            pil_img.save(png_path, format="PNG", dpi=(dpi, dpi), optimize=False)
+            if isinstance(item, (Path, str)):
+                with Image.open(item) as im:
+                    im.convert("RGB").save(png_path, format="PNG", dpi=(dpi, dpi), optimize=False)
+            else:
+                pil_img = Image.fromarray(np.asarray(item, dtype=np.uint8), mode="RGB")
+                pil_img.save(png_path, format="PNG", dpi=(dpi, dpi), optimize=False)
             png_paths.append(str(png_path))
 
         layout_fun = img2pdf.get_fixed_dpi_layout_fun((dpi, dpi))
@@ -100,7 +96,7 @@ def verify_manga_pdf_metadata(pdf_path: Path) -> Dict[str, object]:
     }
 
 
-def export_cbz_archive(pages_rgb: List[np.ndarray], output_cbz_path: Path) -> Path:
+def export_cbz_archive(pages_rgb: Sequence[Union[np.ndarray, Path, str]], output_cbz_path: Path) -> Path:
     """Export sRGB colorized chapter pages into a lossless PNG-packed `.cbz` archive."""
     if not pages_rgb:
         raise ValueError("pages_rgb must contain at least one page image.")
@@ -108,9 +104,13 @@ def export_cbz_archive(pages_rgb: List[np.ndarray], output_cbz_path: Path) -> Pa
     output_cbz_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output_cbz_path, "w", compression=zipfile.ZIP_STORED) as zf:
         for idx, page in enumerate(pages_rgb):
-            buf = io.BytesIO()
-            Image.fromarray(np.asarray(page, dtype=np.uint8), mode="RGB").save(buf, format="PNG")
-            zf.writestr(f"page_{idx + 1:04d}.png", buf.getvalue())
+            if isinstance(page, (Path, str)) and Path(page).suffix.lower() == ".png":
+                zf.write(page, arcname=f"page_{idx + 1:04d}.png")
+            else:
+                buf = io.BytesIO()
+                arr = np.asarray(Image.open(page).convert("RGB")) if isinstance(page, (Path, str)) else np.asarray(page, dtype=np.uint8)
+                Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+                zf.writestr(f"page_{idx + 1:04d}.png", buf.getvalue())
     return output_cbz_path
 
 

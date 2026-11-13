@@ -48,11 +48,13 @@ def extract_cbz_pages(cbz_path: Path) -> List[np.ndarray]:
     return pages
 
 
-def extract_pdf_pages(pdf_path: Path, dpi: int = 300) -> List[np.ndarray]:
+def extract_pdf_pages(pdf_path: Path, dpi: int = 300, max_pages: Optional[int] = None) -> List[np.ndarray]:
     """Extract pages from a PDF via pikepdf raw raster stream inspection or pypdfium2 fallback."""
     pages: List[np.ndarray] = []
     with pikepdf.open(pdf_path) as pdf:
-        for page in pdf.pages:
+        limit = min(len(pdf.pages), max_pages) if (max_pages is not None and max_pages > 0) else len(pdf.pages)
+        for idx in range(limit):
+            page = pdf.pages[idx]
             images = list(page.images.values())
             if len(images) == 1:
                 pdf_img = pikepdf.PdfImage(images[0])
@@ -64,9 +66,10 @@ def extract_pdf_pages(pdf_path: Path, dpi: int = 300) -> List[np.ndarray]:
 
                     doc = pdfium.PdfDocument(str(pdf_path))
                     scale = dpi / 72.0
+                    lim2 = min(len(doc), max_pages) if (max_pages is not None and max_pages > 0) else len(doc)
                     pages = [
                         doc[i].render(scale=scale).to_pil().convert("RGB")  # type: ignore
-                        for i in range(len(doc))
+                        for i in range(lim2)
                     ]
                     return [np.asarray(p, dtype=np.uint8) for p in pages]
                 except ImportError as exc:
@@ -239,8 +242,10 @@ def parse_page_index(filename: str) -> int:
     return int(matches[-1]) if matches else 0
 
 
-def load_chapter_pages(input_path: Path, dpi: int = 300) -> List[Tuple[str, np.ndarray]]:
-    """Load sorted chapter pages `(name, rgb_uint8)` from an image directory, `.cbz`/`.zip`, or `.pdf`."""
+def iter_chapter_pages(
+    input_path: Path, dpi: int = 300, max_pages: Optional[int] = None
+):
+    """Yield `(name, rgb_uint8)` chapter pages one at a time for memory-safe volume ingestion."""
     input_path = Path(input_path)
     valid_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -249,24 +254,65 @@ def load_chapter_pages(input_path: Path, dpi: int = 300) -> List[Tuple[str, np.n
             p for p in input_path.iterdir() if p.is_file() and p.suffix.lower() in valid_exts
         ]
         files.sort(key=lambda p: _natural_sort_key(p.name))
-        pages: List[Tuple[str, np.ndarray]] = []
+        if max_pages is not None and max_pages > 0:
+            files = files[:max_pages]
         for fpath in files:
             with Image.open(fpath) as img:
-                pages.append((fpath.name, np.asarray(img.convert("RGB"), dtype=np.uint8)))
-        return pages
+                yield (fpath.name, np.asarray(img.convert("RGB"), dtype=np.uint8))
+        return
 
     suffix = input_path.suffix.lower()
     if suffix in {".cbz", ".zip"}:
-        imgs = extract_cbz_pages(input_path)
-        return [(f"page_{i:04d}.png", img) for i, img in enumerate(imgs)]
+        with zipfile.ZipFile(input_path, "r") as zf:
+            members = [
+                m
+                for m in zf.namelist()
+                if not m.endswith("/") and Path(m).suffix.lower() in valid_exts
+            ]
+            members.sort(key=_natural_sort_key)
+            if max_pages is not None and max_pages > 0:
+                members = members[:max_pages]
+            for i, member in enumerate(members):
+                with Image.open(io.BytesIO(zf.read(member))) as img:
+                    yield (f"page_{i:04d}.png", np.asarray(img.convert("RGB"), dtype=np.uint8))
+        return
+
     if suffix == ".pdf":
-        imgs = extract_pdf_pages(input_path, dpi=dpi)
-        return [(f"page_{i:04d}.png", img) for i, img in enumerate(imgs)]
+        with pikepdf.open(input_path) as pdf:
+            limit = min(len(pdf.pages), max_pages) if (max_pages is not None and max_pages > 0) else len(pdf.pages)
+            pdfium_doc = None
+            try:
+                for i in range(limit):
+                    page = pdf.pages[i]
+                    images = list(page.images.values())
+                    if len(images) == 1:
+                        pil_img = pikepdf.PdfImage(images[0]).as_pil_image().convert("RGB")
+                        yield (f"page_{i:04d}.png", np.asarray(pil_img, dtype=np.uint8))
+                    else:
+                        if pdfium_doc is None:
+                            import pypdfium2 as pdfium  # type: ignore
+
+                            pdfium_doc = pdfium.PdfDocument(str(input_path))
+                        pil_img = pdfium_doc[i].render(scale=dpi / 72.0).to_pil().convert("RGB")  # type: ignore
+                        yield (f"page_{i:04d}.png", np.asarray(pil_img, dtype=np.uint8))
+            finally:
+                if pdfium_doc is not None and hasattr(pdfium_doc, "close"):
+                    pdfium_doc.close()
+        return
+
     if suffix in valid_exts:
         with Image.open(input_path) as img:
-            return [(input_path.name, np.asarray(img.convert("RGB"), dtype=np.uint8))]
+            yield (input_path.name, np.asarray(img.convert("RGB"), dtype=np.uint8))
+        return
 
     raise ValueError(f"Unsupported input path for chapter ingestion: {input_path}")
+
+
+def load_chapter_pages(
+    input_path: Path, dpi: int = 300, max_pages: Optional[int] = None
+) -> List[Tuple[str, np.ndarray]]:
+    """Load sorted chapter pages `(name, rgb_uint8)` from an image directory, `.cbz`/`.zip`, or `.pdf`."""
+    return list(iter_chapter_pages(input_path, dpi=dpi, max_pages=max_pages))
 
 
 def descreen_page_image(

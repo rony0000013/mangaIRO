@@ -264,15 +264,19 @@ class Flux3KleinColorizer:
             clip_type=comfy.sd.CLIPType.FLUX3,
         )
         encoded_pairs: List[Tuple[Any, Any]] = []
+        prompt_cache: Dict[str, Any] = {}
         with torch.inference_mode():
             base_neg = clip.encode_from_tokens_scheduled(clip.tokenize(""))
             for prompt in prompts:
-                tokens = clip.tokenize(prompt)
-                pos = clip.encode_from_tokens_scheduled(tokens)
-                neg_copy = [[t[0].clone(), dict(t[1])] for t in base_neg]
-                encoded_pairs.append((pos, neg_copy))
+                pos = prompt_cache.get(prompt)
+                if pos is None:
+                    tokens = clip.tokenize(prompt)
+                    pos = clip.encode_from_tokens_scheduled(tokens)
+                    prompt_cache[prompt] = pos
+                encoded_pairs.append((pos, base_neg))
 
         del clip
+        mm.unload_all_models()
         mm.cleanup_models()
         mm.soft_empty_cache()
         gc.collect()
@@ -304,6 +308,49 @@ class Flux3KleinColorizer:
 
         # Stage 4A: Encode all prompts with Qwen3-VL-4B INT8 and offload immediately
         prompt_conds = self._encode_prompts_stage4a(prompts)
+
+        chunk_size = 128
+        if len(line_art_images) > chunk_size:
+            all_outputs: List[np.ndarray] = []
+            for start in range(0, len(line_art_images), chunk_size):
+                end = min(len(line_art_images), start + chunk_size)
+                sub_refs = reference_lists[start:end] if reference_lists else None
+                sub_seeds = seeds[start:end] if seeds else None
+                all_outputs.extend(
+                    self._colorize_encoded_chunk(
+                        line_art_images=line_art_images[start:end],
+                        prompt_conds=prompt_conds[start:end],
+                        reference_lists=sub_refs,
+                        max_side=max_side,
+                        seeds=sub_seeds,
+                    )
+                )
+            return all_outputs
+
+        return self._colorize_encoded_chunk(
+            line_art_images=line_art_images,
+            prompt_conds=prompt_conds,
+            reference_lists=reference_lists,
+            max_side=max_side,
+            seeds=seeds,
+        )
+
+    def _colorize_encoded_chunk(
+        self,
+        line_art_images: List[np.ndarray],
+        prompt_conds: List[Tuple[Any, Any]],
+        reference_lists: Optional[List[List[np.ndarray]]],
+        max_side: int,
+        seeds: Optional[List[int]],
+    ) -> List[np.ndarray]:
+        """Run Stage 4B (VAE encode) -> Stage 4C (DiT sample) -> VAE decode for a chunk <= 128 items."""
+        import comfy.model_management as mm  # type: ignore
+        import comfy.samplers  # type: ignore
+        import comfy.sd  # type: ignore
+        import torch  # type: ignore
+        from comfy_extras.nodes_custom_sampler import Noise_RandomNoise, SamplerCustomAdvanced  # type: ignore
+        from comfy_extras.nodes_edit_model import ReferenceLatent  # type: ignore
+        from comfy_extras.nodes_flux import Flux2Scheduler  # type: ignore
 
         # Stage 4B: Load FLUX.2 VAE and encode reference latents
         vae = self._load_flux2_vae()
@@ -339,6 +386,7 @@ class Flux3KleinColorizer:
                 prepared_items.append((orig_w, orig_h, tw, th, pos_cur, neg_cur))
 
         del vae
+        mm.unload_all_models()
         mm.cleanup_models()
         mm.soft_empty_cache()
         gc.collect()
@@ -348,9 +396,12 @@ class Flux3KleinColorizer:
         # Stage 4C: Load FLUX.3 Klein INT8 DiT, run sampling, then offload DiT before VAE decode
         unet = comfy.sd.load_diffusion_model(str(self.paths.flux3_klein_int8_path))
         sampled_latents: List[Tuple[int, int, torch.Tensor]] = []
+        sampler = comfy.samplers.sampler_object("euler")
         try:
             with torch.inference_mode():
-                for idx, (orig_w, orig_h, tw, th, pos_cur, neg_cur) in enumerate(prepared_items):
+                for idx in range(len(prepared_items)):
+                    orig_w, orig_h, tw, th, pos_cur, neg_cur = prepared_items[idx]
+                    prepared_items[idx] = None  # type: ignore[call-overload]
                     cur_seed = seeds[idx] if seeds and idx < len(seeds) else (self.seed + idx)
                     empty_latent = torch.zeros(
                         [1, 128, th // 16, tw // 16], device=mm.intermediate_device()
@@ -359,7 +410,6 @@ class Flux3KleinColorizer:
                     guider = comfy.samplers.CFGGuider(unet)
                     guider.set_conds(pos_cur, neg_cur)
                     guider.set_cfg(self.cfg)
-                    sampler = comfy.samplers.sampler_object("euler")
                     noise_obj = Noise_RandomNoise(cur_seed)
                     _, out_denoised = SamplerCustomAdvanced.execute(
                         noise=noise_obj,
@@ -369,8 +419,10 @@ class Flux3KleinColorizer:
                         latent_image={"samples": empty_latent},
                     )
                     sampled_latents.append((orig_w, orig_h, out_denoised["samples"].detach().cpu()))
+                    del pos_cur, neg_cur, guider
         finally:
-            del unet
+            del prepared_items, unet
+            mm.unload_all_models()
             mm.cleanup_models()
             mm.soft_empty_cache()
             gc.collect()
@@ -392,6 +444,7 @@ class Flux3KleinColorizer:
                     outputs.append(np.asarray(pil_out, dtype=np.uint8))
         finally:
             del vae
+            mm.unload_all_models()
             mm.cleanup_models()
             mm.soft_empty_cache()
             gc.collect()

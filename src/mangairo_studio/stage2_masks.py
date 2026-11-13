@@ -387,10 +387,26 @@ class MagiV3Analyzer:
         # endlessly after `[2, 0]`. Blocking consecutive `<s>` (`[0, 0]`) preserves
         # the leading `</s><s>` prefix required by downstream association logic.
         _orig_generate = model.generate
+        bos_id = processor.tokenizer.bos_token_id
+        pad_id = processor.tokenizer.pad_token_id if processor.tokenizer.pad_token_id is not None else (bos_id or 1)
 
         def _generate_with_bos_guard(*args: Any, **kwargs: Any) -> Any:
             kwargs.setdefault("bad_words_ids", [[0, 0]])
-            return _orig_generate(*args, **kwargs)
+            out_ids = _orig_generate(*args, **kwargs)
+            if bos_id is not None and isinstance(out_ids, torch.Tensor) and out_ids.ndim == 2:
+                missing = ~(out_ids == bos_id).any(dim=1)
+                if bool(missing.any()):
+                    bos_tok = torch.tensor([bos_id], dtype=out_ids.dtype, device=out_ids.device)
+                    pad_tok = torch.tensor([pad_id], dtype=out_ids.dtype, device=out_ids.device)
+                    rows = []
+                    for r_i in range(out_ids.shape[0]):
+                        row = out_ids[r_i]
+                        if bool(missing[r_i]):
+                            rows.append(torch.cat([row[:1], bos_tok, row[1:]], dim=0))
+                        else:
+                            rows.append(torch.cat([row, pad_tok], dim=0))
+                    out_ids = torch.stack(rows, dim=0)
+            return out_ids
 
         model.generate = _generate_with_bos_guard  # type: ignore[method-assign]
         self.model = model
@@ -418,8 +434,8 @@ class MagiV3Analyzer:
         y2 = max(y1 + 1, min(img_h, max(coords[1], coords[3])))
         return BoundingBox(int(x1), int(y1), int(x2), int(y2))
 
-    def analyze_page(self, page_rgb: np.ndarray) -> PageLayoutGraph:
-        """Run Magi v3 detections, OCR, speaker links, and 256-d character embeddings."""
+    def analyze_page(self, page_rgb: np.ndarray, run_ocr: bool = True) -> PageLayoutGraph:
+        """Run Magi v3 detections, optional OCR, speaker links, and 256-d character embeddings."""
         import torch
 
         self.load()
@@ -427,8 +443,17 @@ class MagiV3Analyzer:
         w, h = pil_img.size
 
         with torch.no_grad():
-            det_list = self.model.predict_detections_and_associations([pil_img], self.processor)
-            det = det_list[0]
+            try:
+                det_list = self.model.predict_detections_and_associations([pil_img], self.processor)
+                det = det_list[0]
+            except (IndexError, RuntimeError):
+                det = {
+                    "panels": [],
+                    "characters": [],
+                    "texts": [],
+                    "text_character_associations": [],
+                    "is_essential_text": [],
+                }
 
             raw_panels = [self._to_bbox(b, w, h) for b in det.get("panels", [])]
             if not raw_panels:
@@ -444,12 +469,15 @@ class MagiV3Analyzer:
                     if t_idx not in speaker_links:
                         speaker_links[t_idx] = c_idx
 
-            # Run OCR for text blocks
+            # Run OCR for text blocks only when requested
             ocr_texts: List[str] = []
-            try:
-                ocr_res = self.model.predict_ocr([pil_img], self.processor)[0]
-                ocr_texts = list(ocr_res.get("ocr_texts", []))
-            except Exception:
+            if run_ocr:
+                try:
+                    ocr_res = self.model.predict_ocr([pil_img], self.processor)[0]
+                    ocr_texts = list(ocr_res.get("ocr_texts", []))
+                except Exception:
+                    ocr_texts = [""] * len(text_blocks)
+            else:
                 ocr_texts = [""] * len(text_blocks)
 
             # Derive 256-d normalized visual appearance embeddings per detected character crop
