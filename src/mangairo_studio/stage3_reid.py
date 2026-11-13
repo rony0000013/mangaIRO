@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+from PIL import Image
 from pydantic import BaseModel, Field
+
+from mangairo_studio.model_registry import resolve_model_paths
 
 
 class CharacterPaletteSchema(BaseModel):
@@ -236,3 +241,153 @@ class CharacterMemoryBank:
             has_face_anchor=bool(has_face and v_face is not None),
         )
         return schema, False, max(0.0, best_score)
+
+    def save_to_disk(self, store_path: Path) -> Path:
+        """Persist cluster centroids and Pydantic character palette schemas to JSON."""
+        store_path = Path(store_path)
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+        serial = {
+            "ema_alpha": self.ema_alpha,
+            "ema_min_score": self.ema_min_score,
+            "clusters": {cid: rec.model_dump() for cid, rec in self.clusters.items()},
+        }
+        store_path.write_text(json.dumps(serial, indent=2), encoding="utf-8")
+        return store_path
+
+    @classmethod
+    def load_from_disk(cls, store_path: Path) -> "CharacterMemoryBank":
+        """Restore `CharacterMemoryBank` state from disk JSON."""
+        data = json.loads(Path(store_path).read_text(encoding="utf-8"))
+        bank = cls(
+            ema_alpha=float(data.get("ema_alpha", 0.10)),
+            ema_min_score=float(data.get("ema_min_score", 0.85)),
+        )
+        for cid, rec_dict in data.get("clusters", {}).items():
+            bank.clusters[cid] = CharacterClusterRecord.model_validate(rec_dict)
+        return bank
+
+
+class DINOv3Extractor:
+    """768-d appearance & background descriptor using `D:\\models\\mangairo\\dinov3-vits16-onnx\\onnx\\model.onnx`."""
+
+    IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+    IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
+    def __init__(self, model_dir: Path | str | None = None) -> None:
+        paths = resolve_model_paths(model_dir)
+        self.onnx_path = Path(paths.dinov3_onnx_path)
+        self._session: Any = None
+
+    def _get_session(self) -> Any:
+        if self._session is None:
+            import onnxruntime as ort  # type: ignore
+
+            providers = ["CPUExecutionProvider"]
+            self._session = ort.InferenceSession(str(self.onnx_path), providers=providers)
+        return self._session
+
+    def extract(
+        self, image_rgb: np.ndarray, mask: Optional[np.ndarray] = None
+    ) -> np.ndarray:
+        """Extract $L_2$-normalized 768-d embedding (`[pooler_384 || patch_mean_384]`)."""
+        arr = np.asarray(image_rgb, dtype=np.uint8)
+        if arr.ndim == 2:
+            arr = np.stack([arr] * 3, axis=-1)
+        else:
+            arr = arr[..., :3].copy()
+
+        if mask is not None:
+            bg = mask <= 0
+            if np.any(~bg):
+                arr[bg] = 128
+
+        pil_img = Image.fromarray(arr).resize((224, 224), resample=Image.Resampling.BICUBIC)
+        x = np.asarray(pil_img, dtype=np.float32) / 255.0
+        x = np.transpose(x, (2, 0, 1))[None, ...]  # [1, 3, 224, 224]
+        x = (x - self.IMAGENET_MEAN) / self.IMAGENET_STD
+
+        sess = self._get_session()
+        last_hidden, pooler = sess.run(None, {"pixel_values": x.astype(np.float32)})
+        # last_hidden: [1, 1 + 4 + 196, 384] -> 196 patch tokens start at index 5
+        patch_mean = last_hidden[:, 5:, :].mean(axis=1)  # [1, 384]
+        vec = np.concatenate([pooler[0], patch_mean[0]], axis=0).astype(np.float32)
+        return _unit_norm(vec)
+
+
+class InsightFaceExtractor:
+    """512-d face biometric descriptor via `D:\\models\\mangairo\\insightface\\buffalo_s` ONNX models."""
+
+    def __init__(self, model_dir: Path | str | None = None) -> None:
+        paths = resolve_model_paths(model_dir)
+        self.buffalo_dir = Path(paths.insightface_buffalo_s_dir)
+        self.det_path = self.buffalo_dir / "det_500m.onnx"
+        self.rec_path = self.buffalo_dir / "w600k_mbf.onnx"
+        self._det_session: Any = None
+        self._rec_session: Any = None
+
+    def _get_rec_session(self) -> Any:
+        if self._rec_session is None:
+            import onnxruntime as ort  # type: ignore
+
+            self._rec_session = ort.InferenceSession(
+                str(self.rec_path), providers=["CPUExecutionProvider"]
+            )
+        return self._rec_session
+
+    def _get_det_session(self) -> Any:
+        if self._det_session is None:
+            import onnxruntime as ort  # type: ignore
+
+            self._det_session = ort.InferenceSession(
+                str(self.det_path), providers=["CPUExecutionProvider"]
+            )
+        return self._det_session
+
+    def _has_scrf_response(self, crop_rgb: np.ndarray, score_thresh: float = 0.25) -> bool:
+        """Check SCRFD `det_500m.onnx` confidence on resized 640x640 crop."""
+        sess = self._get_det_session()
+        in_name = sess.get_inputs()[0].name
+        pil_img = Image.fromarray(crop_rgb).resize((640, 640), resample=Image.Resampling.BILINEAR)
+        x = (np.asarray(pil_img, dtype=np.float32) - 127.5) / 128.0
+        # Convert RGB -> BGR order expected by InsightFace ONNX models
+        x = x[..., ::-1]
+        x = np.transpose(x, (2, 0, 1))[None, ...].astype(np.float32)
+        outputs = sess.run(None, {in_name: x})
+        # First 3 tensors are classification scores at strides 8, 16, 32
+        max_score = max(float(np.max(out)) for out in outputs[:3] if out.size > 0)
+        return max_score >= score_thresh
+
+    def extract(
+        self,
+        char_crop_rgb: np.ndarray,
+        allow_upper_head_fallback: bool = True,
+    ) -> Tuple[Optional[np.ndarray], bool]:
+        """Extract 512-d normalized MobileFaceNet embedding from character/head crop."""
+        arr = np.asarray(char_crop_rgb, dtype=np.uint8)
+        if arr.ndim == 2:
+            arr = np.stack([arr] * 3, axis=-1)
+        else:
+            arr = arr[..., :3]
+
+        if arr.shape[0] < 16 or arr.shape[1] < 16:
+            return None, False
+
+        has_face = self._has_scrf_response(arr)
+        if not has_face and not allow_upper_head_fallback:
+            return None, False
+
+        # Focus upper-half head region when full body crop is supplied
+        h, w = arr.shape[:2]
+        head_crop = arr[: max(16, int(h * 0.55)), max(0, int(w * 0.15)) : min(w, int(w * 0.85))]
+        if head_crop.shape[0] < 12 or head_crop.shape[1] < 12:
+            head_crop = arr
+
+        pil_face = Image.fromarray(head_crop).resize((112, 112), resample=Image.Resampling.BICUBIC)
+        x = (np.asarray(pil_face, dtype=np.float32) - 127.5) / 127.5
+        x = x[..., ::-1]  # BGR
+        x = np.transpose(x, (2, 0, 1))[None, ...].astype(np.float32)
+
+        sess = self._get_rec_session()
+        in_name = sess.get_inputs()[0].name
+        emb = sess.run(None, {in_name: x})[0][0]
+        return _unit_norm(emb), bool(has_face or allow_upper_head_fallback)

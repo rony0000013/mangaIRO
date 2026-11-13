@@ -1,20 +1,25 @@
-"""Stage 4: Two-Phase 8GB VRAM Manager, Resolution-Bucket Batching & Dual-Path FP8 Colorizer."""
+"""Stage 4: Two-Phase 8GB VRAM Manager, Resolution-Bucket Batching & FLUX.3 Klein Colorizer."""
 
 from __future__ import annotations
 
 import gc
+import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
+from PIL import Image
 
+from mangairo_studio.model_registry import resolve_model_paths
+from mangairo_studio.stage3_reid import cosine_similarity
 from mangairo_studio.stage5_composite import lab_to_rgb, rgb_to_lab
 
 BucketName = Literal["small_512x512", "medium_512x768", "large_1024x1024"]
 
 BUCKET_MAX_BATCH_SIZE: Dict[BucketName, int] = {
-    "small_512x512": 4,
-    "medium_512x768": 2,
+    "small_512x512": 2,
+    "medium_512x768": 1,
     "large_1024x1024": 1,
 }
 
@@ -27,18 +32,20 @@ BUCKET_TARGET_RESOLUTION: Dict[BucketName, Tuple[int, int]] = {
 
 @dataclass
 class PanelJob:
-    """Single manga panel queued for resolution-bucketed diffusion colorization."""
+    """Single manga panel queued for resolution-bucketed FLUX.3 Klein colorization."""
 
     panel_id: str
     width: int
     height: int
     num_characters: int = 1
     scene_group_id: str = "scene_001"
+    prompt: str = ""
+    reference_images: List[np.ndarray] = field(default_factory=list)
 
 
 @dataclass
 class TwoPhaseVRAMManager:
-    """Enforces sequential Phase I (~2.4 GB) -> empty_cache() -> Phase II (~6.6 GB) on 8GB RTX 4060."""
+    """Enforces sequential Phase I (<3.5 GB) -> empty_cache() -> Phase II (<=6.8 GB) on 8GB RTX 4060."""
 
     vram_budget_gb: float = 7.2
     active_phase: Literal["idle", "phase1_perception", "phase2_colorization"] = "idle"
@@ -48,12 +55,25 @@ class TwoPhaseVRAMManager:
         if self.active_phase == "phase2_colorization":
             self.teardown_active_phase()
         self.active_phase = "phase1_perception"
-        self.loaded_models = ["magi-v3-fp16", "comic-text-detector", "anime-segmentation", "dinov2-base"]
+        self.loaded_models = [
+            "magi-v3-q4",
+            "comic-text-detector",
+            "birefnet-toonout-fp16",
+            "dinov3-vits16-onnx",
+            "insightface-cheetah_s",
+        ]
 
     def teardown_active_phase(self) -> None:
         self.loaded_models.clear()
         self.active_phase = "idle"
         gc.collect()
+        try:
+            import comfy.model_management as mm  # type: ignore
+
+            mm.cleanup_models()
+            mm.soft_empty_cache()
+        except Exception:
+            pass
         try:
             import torch  # type: ignore
 
@@ -66,7 +86,11 @@ class TwoPhaseVRAMManager:
         if self.active_phase != "idle":
             self.teardown_active_phase()
         self.active_phase = "phase2_colorization"
-        self.loaded_models = ["sdxl-base-1.0-fp8", "controlnet-union-sdxl-fp8", "manganinja-ref-unet"]
+        self.loaded_models = [
+            "flux3-image-klein-int8",
+            "qwen3-vl-4b-int8",
+            "flux2-vae",
+        ]
 
 
 def assign_resolution_bucket(width: int, height: int) -> BucketName:
@@ -80,7 +104,7 @@ def assign_resolution_bucket(width: int, height: int) -> BucketName:
 
 
 def group_panels_into_batches(jobs: List[PanelJob]) -> Dict[BucketName, List[List[PanelJob]]]:
-    """Group panels into resolution buckets and chunk by hardware-safe batch size (B=4, B=2, B=1)."""
+    """Group panels into resolution buckets and chunk by hardware-safe batch size (B=2, B=1, B=1)."""
     grouped: Dict[BucketName, List[PanelJob]] = {
         "small_512x512": [],
         "medium_512x768": [],
@@ -99,11 +123,42 @@ def group_panels_into_batches(jobs: List[PanelJob]) -> Dict[BucketName, List[Lis
     return batched
 
 
-def route_panel_colorizer_path(job: PanelJob) -> Literal["path_a_manganinja_dacon", "path_b_sdxl_regional"]:
-    """Dual-path routing: Path A (1-2 chars) vs Path B (multi-character or wide environment > 1024)."""
-    if job.num_characters <= 2 and max(job.width, job.height) <= 1024:
-        return "path_a_manganinja_dacon"
-    return "path_b_sdxl_regional"
+def select_flux3_klein_mode(
+    job: PanelJob,
+) -> Literal["single_pass", "tiled_multidiffusion"]:
+    """Select single-pass FLUX.3 Klein vs overlapping MultiDiffusion tiling for oversized spreads."""
+    if max(job.width, job.height) <= 1024:
+        return "single_pass"
+    return "tiled_multidiffusion"
+
+
+def route_panel_colorizer_path(
+    job: PanelJob,
+) -> Literal["flux3_klein_single_pass", "flux3_klein_multidiffusion_tiled"]:
+    """Single-backbone FLUX.3 Klein routing (standard bucketed pass vs tiled spread mode)."""
+    if select_flux3_klein_mode(job) == "single_pass":
+        return "flux3_klein_single_pass"
+    return "flux3_klein_multidiffusion_tiled"
+
+
+def group_panels_into_scenes(
+    bg_embeddings: Sequence[np.ndarray],
+    sim_threshold: float = 0.72,
+) -> List[List[int]]:
+    """Group consecutive panels into coherent SceneGroups when DINOv3 bg cosine >= `0.72`."""
+    if not bg_embeddings:
+        return []
+    scenes: List[List[int]] = [[0]]
+    anchor_emb = np.asarray(bg_embeddings[0], dtype=np.float32)
+
+    for idx in range(1, len(bg_embeddings)):
+        emb = np.asarray(bg_embeddings[idx], dtype=np.float32)
+        if cosine_similarity(anchor_emb, emb) >= sim_threshold:
+            scenes[-1].append(idx)
+        else:
+            scenes.append([idx])
+            anchor_emb = emb
+    return scenes
 
 
 def compute_multidiffusion_tiles(
@@ -112,10 +167,7 @@ def compute_multidiffusion_tiles(
     tile_px: int = 1024,
     overlap_px: int = 256,
 ) -> List[Tuple[int, int, int, int]]:
-    """Compute overlapping pixel tile coordinates `(x1, y1, x2, y2)` for oversized spreads (>1024x1024).
-
-    Corresponds to latent tile size `128x128` (`1024x1024` px) with stride `96` (`overlap 32` = `256` px).
-    """
+    """Compute overlapping pixel tile coordinates `(x1, y1, x2, y2)` for oversized spreads (>1024x1024)."""
     stride = max(1, tile_px - overlap_px)
     xs = list(range(0, max(1, canvas_w - tile_px + 1), stride))
     if not xs or xs[-1] + tile_px < canvas_w:
@@ -138,13 +190,7 @@ def apply_reinhard_scene_illuminant_transfer(
     anchor_bg_mask: np.ndarray,
     blend_weight: float = 0.35,
 ) -> np.ndarray:
-    """Transfer anchor panel background CIE L*a*b* `(a*, b*)` statistics to subsequent scene panels.
-
-    Prevents cross-panel scene background flickering while preserving foreground characters.
-
-    TODO(agent): Combine with `StoryDiffusion` Consistent Self-Attention across `[K_1 || K_{m-1} || K_m]`
-    inside the UNet upsampling blocks during diffusion sampling.
-    """
+    """Transfer anchor panel background CIE L*a*b* `(a*, b*)` statistics to subsequent scene panels."""
     p_lab = rgb_to_lab(panel_rgb)
     a_lab = rgb_to_lab(anchor_rgb)
 
@@ -169,40 +215,202 @@ def apply_reinhard_scene_illuminant_transfer(
     return lab_to_rgb(out_lab)
 
 
-def build_8gb_colorizer_pipeline() -> Any:
-    """Initialize 8GB VRAM-safe FP8 quantized SDXL + ControlNet-Union pipeline.
+def _snap_to_multiple_of_16(w: int, h: int, max_side: int = 896) -> Tuple[int, int]:
+    """Scale `(w, h)` so max dimension <= `max_side` and both dims are multiples of 16."""
+    scale = min(1.0, float(max_side) / float(max(w, h, 1)))
+    nw = max(256, int(round((w * scale) / 16.0)) * 16)
+    nh = max(256, int(round((h * scale) / 16.0)) * 16)
+    return nw, nh
 
-    TODO(agent): Load `MangaNinja` (`ali-vilab/MangaNinjia`) & `DACoN` (`kzmngt/DACoN`) checkpoints
-    for Path A alongside this SDXL ControlNet-Union FP8 pipeline for Path B.
-    """
-    import torch  # type: ignore
-    from diffusers import (  # type: ignore
-        AutoencoderKL,
-        ControlNetUnionModel,
-        StableDiffusionXLControlNetUnionPipeline,
-    )
-    from torchao.quantization import float8_weight_only, quantize_  # type: ignore
 
-    controlnet = ControlNetUnionModel.from_pretrained(
-        "xinsir/controlnet-union-sdxl-1.0",
-        torch_dtype=torch.float16,
-        variant="fp16",
+class Flux3KleinColorizer:
+    """Sequential 8GB-VRAM ComfyUI executor for FLUX.3 Image Klein + Qwen3-VL-4B + FLUX.2 VAE."""
+
+    def __init__(
+        self,
+        model_dir: Path | str | None = None,
+        steps: int = 6,
+        cfg: float = 1.0,
+        seed: int = 42,
+        enable_model_cpu_offload: bool = True,
+        enable_vae_tiling: bool = True,
+    ) -> None:
+        self.paths = resolve_model_paths(model_dir)
+        self.steps = steps
+        self.cfg = cfg
+        self.seed = seed
+        self.enable_model_cpu_offload = enable_model_cpu_offload
+        self.enable_vae_tiling = enable_vae_tiling
+
+    def _load_flux2_vae(self) -> Any:
+        """Load FLUX.2 VAE via ComfyUI's metadata-aware safetensors loader."""
+        import comfy.sd  # type: ignore
+        import comfy.utils  # type: ignore
+
+        vae_sd, vae_meta = comfy.utils.load_torch_file(
+            str(self.paths.flux2_vae_path), safe_load=True, return_metadata=True
+        )
+        return comfy.sd.VAE(sd=vae_sd, metadata=vae_meta)
+
+    def _encode_prompts_stage4a(self, prompts: List[str]) -> List[Tuple[Any, Any]]:
+        """Stage 4A: Load Qwen3-VL-4B on GPU, encode all prompts, then evict CLIP to reclaim VRAM."""
+        import comfy.model_management as mm  # type: ignore
+        import comfy.sd  # type: ignore
+        import torch  # type: ignore
+
+        clip = comfy.sd.load_clip(
+            ckpt_paths=[str(self.paths.qwen3_vl_4b_int8_path)],
+            embedding_directory=str(self.paths.models_root),
+            clip_type=comfy.sd.CLIPType.FLUX3,
+        )
+        encoded_pairs: List[Tuple[Any, Any]] = []
+        with torch.inference_mode():
+            base_neg = clip.encode_from_tokens_scheduled(clip.tokenize(""))
+            for prompt in prompts:
+                tokens = clip.tokenize(prompt)
+                pos = clip.encode_from_tokens_scheduled(tokens)
+                neg_copy = [[t[0].clone(), dict(t[1])] for t in base_neg]
+                encoded_pairs.append((pos, neg_copy))
+
+        del clip
+        mm.cleanup_models()
+        mm.soft_empty_cache()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return encoded_pairs
+
+    def colorize_batch(
+        self,
+        line_art_images: List[np.ndarray],
+        prompts: List[str],
+        reference_lists: Optional[List[List[np.ndarray]]] = None,
+        max_side: int = 768,
+        seeds: Optional[List[int]] = None,
+    ) -> List[np.ndarray]:
+        """Execute Stage 4A -> Stage 4B -> Stage 4C end-to-end across a batch of panels/sheets."""
+        if not line_art_images:
+            return []
+        if len(line_art_images) != len(prompts):
+            raise ValueError("line_art_images and prompts must have equal length.")
+
+        import comfy.model_management as mm  # type: ignore
+        import comfy.samplers  # type: ignore
+        import comfy.sd  # type: ignore
+        import torch  # type: ignore
+        from comfy_extras.nodes_custom_sampler import Noise_RandomNoise, SamplerCustomAdvanced  # type: ignore
+        from comfy_extras.nodes_edit_model import ReferenceLatent  # type: ignore
+        from comfy_extras.nodes_flux import Flux2Scheduler  # type: ignore
+
+        # Stage 4A: Encode all prompts with Qwen3-VL-4B INT8 and offload immediately
+        prompt_conds = self._encode_prompts_stage4a(prompts)
+
+        # Stage 4B: Load FLUX.2 VAE and encode reference latents
+        vae = self._load_flux2_vae()
+
+        def _rgb_to_flux_tensor(arr: np.ndarray, tw: int, th: int) -> torch.Tensor:
+            if arr.ndim == 2:
+                rgb = np.stack([arr] * 3, axis=-1)
+            else:
+                rgb = arr[..., :3]
+            resized = np.asarray(
+                Image.fromarray(rgb.astype(np.uint8)).resize((tw, th), Image.Resampling.LANCZOS),
+                dtype=np.float32,
+            ) / 255.0
+            return torch.from_numpy(resized)[None, ...]  # [1, H, W, 3]
+
+        prepared_items: List[Tuple[int, int, int, int, Any, Any]] = []
+        with torch.inference_mode():
+            for idx, (img_arr, (pos, neg)) in enumerate(zip(line_art_images, prompt_conds)):
+                orig_h, orig_w = img_arr.shape[:2]
+                tw, th = _snap_to_multiple_of_16(orig_w, orig_h, max_side=max_side)
+
+                pos_cur, neg_cur = pos, neg
+                refs = reference_lists[idx] if reference_lists and idx < len(reference_lists) else []
+                # Image 1 is always the target line-art / grayscale image to preserve structure
+                all_ref_imgs = [img_arr] + list(refs)
+                for r_idx, r_img in enumerate(all_ref_imgs):
+                    rw, rh = _snap_to_multiple_of_16(r_img.shape[1], r_img.shape[0], max_side=max_side)
+                    r_tensor = _rgb_to_flux_tensor(r_img, tw if r_idx == 0 else rw, th if r_idx == 0 else rh)
+                    r_latent = vae.encode(r_tensor[..., :3])
+                    pos_cur = ReferenceLatent.execute(pos_cur, {"samples": r_latent})[0]
+                    neg_cur = ReferenceLatent.execute(neg_cur, {"samples": r_latent})[0]
+
+                prepared_items.append((orig_w, orig_h, tw, th, pos_cur, neg_cur))
+
+        del vae
+        mm.cleanup_models()
+        mm.soft_empty_cache()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        # Stage 4C: Load FLUX.3 Klein INT8 DiT, run sampling, then offload DiT before VAE decode
+        unet = comfy.sd.load_diffusion_model(str(self.paths.flux3_klein_int8_path))
+        sampled_latents: List[Tuple[int, int, torch.Tensor]] = []
+        try:
+            with torch.inference_mode():
+                for idx, (orig_w, orig_h, tw, th, pos_cur, neg_cur) in enumerate(prepared_items):
+                    cur_seed = seeds[idx] if seeds and idx < len(seeds) else (self.seed + idx)
+                    empty_latent = torch.zeros(
+                        [1, 128, th // 16, tw // 16], device=mm.intermediate_device()
+                    )
+                    sigmas = Flux2Scheduler.execute(self.steps, tw, th)[0]
+                    guider = comfy.samplers.CFGGuider(unet)
+                    guider.set_conds(pos_cur, neg_cur)
+                    guider.set_cfg(self.cfg)
+                    sampler = comfy.samplers.sampler_object("euler")
+                    noise_obj = Noise_RandomNoise(cur_seed)
+                    _, out_denoised = SamplerCustomAdvanced.execute(
+                        noise=noise_obj,
+                        guider=guider,
+                        sampler=sampler,
+                        sigmas=sigmas,
+                        latent_image={"samples": empty_latent},
+                    )
+                    sampled_latents.append((orig_w, orig_h, out_denoised["samples"].detach().cpu()))
+        finally:
+            del unet
+            mm.cleanup_models()
+            mm.soft_empty_cache()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        # Decode sampled latents with FLUX.2 VAE
+        vae = self._load_flux2_vae()
+        outputs: List[np.ndarray] = []
+        try:
+            with torch.inference_mode():
+                for orig_w, orig_h, lat_samples in sampled_latents:
+                    if self.enable_vae_tiling and hasattr(vae, "decode_tiled"):
+                        decoded = vae.decode_tiled(lat_samples)
+                    else:
+                        decoded = vae.decode(lat_samples)
+                    img_np = np.clip(decoded[0].detach().cpu().numpy() * 255.0, 0, 255).round().astype(np.uint8)
+                    pil_out = Image.fromarray(img_np).resize((orig_w, orig_h), Image.Resampling.LANCZOS)
+                    outputs.append(np.asarray(pil_out, dtype=np.uint8))
+        finally:
+            del vae
+            mm.cleanup_models()
+            mm.soft_empty_cache()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        return outputs
+
+
+def build_8gb_colorizer_pipeline(
+    model_dir: Path | str | None = None,
+    steps: int = 6,
+    cfg: float = 1.0,
+) -> Flux3KleinColorizer:
+    """Initialize 8GB VRAM-safe FLUX.3 Image Klein INT8 + Qwen3-VL-4B + FLUX.2 VAE colorizer."""
+    return Flux3KleinColorizer(
+        model_dir=model_dir,
+        steps=steps,
+        cfg=cfg,
+        enable_model_cpu_offload=True,
+        enable_vae_tiling=True,
     )
-    vae = AutoencoderKL.from_pretrained(
-        "madebyollin/sdxl-vae-fp16-fix",
-        torch_dtype=torch.float16,
-    )
-    pipe = StableDiffusionXLControlNetUnionPipeline.from_pretrained(
-        "stabilityai/stable-diffusion-xl-base-1.0",
-        controlnet=controlnet,
-        vae=vae,
-        torch_dtype=torch.float16,
-        variant="fp16",
-    )
-    quantize_(pipe.unet, float8_weight_only())
-    quantize_(pipe.controlnet, float8_weight_only())
-    pipe.enable_model_cpu_offload()
-    pipe.vae.enable_tiling()
-    pipe.vae.enable_slicing()
-    pipe.unet = torch.compile(pipe.unet, mode="reduce-overhead", fullgraph=False)
-    return pipe

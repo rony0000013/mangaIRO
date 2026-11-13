@@ -154,3 +154,88 @@ def compute_mean_bubble_chroma(final_rgb: np.ndarray, bubble_mask: np.ndarray) -
     )
     chroma = np.where(neutral, 0.0, chroma)
     return float(np.mean(chroma))
+
+
+def pre_inpaint_sfx_telea(
+    image_rgb: np.ndarray, sfx_mask: np.ndarray, inpaint_radius: int = 3
+) -> np.ndarray:
+    """Inpaint floating SFX regions prior to colorization using Telea fast marching."""
+    if not np.any(sfx_mask > 0):
+        return np.asarray(image_rgb, dtype=np.uint8).copy()
+    import cv2  # type: ignore
+
+    arr = np.asarray(image_rgb, dtype=np.uint8)
+    if arr.ndim == 2:
+        bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+        inpainted = cv2.inpaint(
+            bgr, (sfx_mask > 0).astype(np.uint8) * 255, float(inpaint_radius), cv2.INPAINT_TELEA
+        )
+        return cv2.cvtColor(inpainted, cv2.COLOR_BGR2GRAY)
+    bgr = cv2.cvtColor(arr[..., :3], cv2.COLOR_RGB2BGR)
+    inpainted = cv2.inpaint(
+        bgr, (sfx_mask > 0).astype(np.uint8) * 255, float(inpaint_radius), cv2.INPAINT_TELEA
+    )
+    return cv2.cvtColor(inpainted, cv2.COLOR_BGR2RGB)
+
+
+def compute_edge_ssim(
+    orig_gray: np.ndarray,
+    final_rgb: np.ndarray,
+    bubble_mask: Optional[np.ndarray] = None,
+) -> float:
+    """Compute Sobel gradient magnitude SSIM between original grayscale scan and colorized luminance."""
+    import cv2  # type: ignore
+    from skimage.metrics import structural_similarity as ssim  # type: ignore
+
+    g_orig = (
+        orig_gray[..., :3].mean(axis=-1).astype(np.float32)
+        if orig_gray.ndim == 3
+        else orig_gray.astype(np.float32)
+    )
+    f_arr = np.asarray(final_rgb, dtype=np.float32)
+    # Use perceptual Rec.601 luminance
+    g_final = (
+        0.299 * f_arr[..., 0] + 0.587 * f_arr[..., 1] + 0.114 * f_arr[..., 2]
+        if f_arr.ndim == 3
+        else f_arr
+    )
+
+    if g_orig.shape != g_final.shape:
+        g_final = cv2.resize(g_final, (g_orig.shape[1], g_orig.shape[0]), interpolation=cv2.INTER_AREA)
+
+    gx1 = cv2.Sobel(g_orig, cv2.CV_32F, 1, 0, ksize=3)
+    gy1 = cv2.Sobel(g_orig, cv2.CV_32F, 0, 1, ksize=3)
+    edge1 = np.hypot(gx1, gy1)
+
+    gx2 = cv2.Sobel(g_final, cv2.CV_32F, 1, 0, ksize=3)
+    gy2 = cv2.Sobel(g_final, cv2.CV_32F, 0, 1, ksize=3)
+    edge2 = np.hypot(gx2, gy2)
+
+    if bubble_mask is not None and np.any(bubble_mask > 0):
+        b = bubble_mask > 0
+        edge2[b] = edge1[b]
+
+    max_e = max(float(np.max(edge1)), float(np.max(edge2)), 1.0)
+    win = min(7, edge1.shape[0] if edge1.shape[0] % 2 == 1 else edge1.shape[0] - 1, edge1.shape[1] if edge1.shape[1] % 2 == 1 else edge1.shape[1] - 1)
+    if win < 3:
+        return 1.0
+    return float(ssim(edge1, edge2, data_range=max_e, win_size=win))
+
+
+def compute_character_delta_e2000(
+    rgb_a: np.ndarray,
+    mask_a: np.ndarray,
+    rgb_b: np.ndarray,
+    mask_b: np.ndarray,
+) -> float:
+    """Compute CIE Delta E_2000 between mean character foreground L*a*b* palettes across panels."""
+    from skimage.color import deltaE_ciede2000  # type: ignore
+
+    ma = mask_a > 0
+    mb = mask_b > 0
+    if not np.any(ma) or not np.any(mb):
+        return 0.0
+
+    lab_a = rgb_to_lab(rgb_a)[ma].mean(axis=0, keepdims=True)
+    lab_b = rgb_to_lab(rgb_b)[mb].mean(axis=0, keepdims=True)
+    return float(deltaE_ciede2000(lab_a, lab_b)[0])

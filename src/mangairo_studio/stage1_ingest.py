@@ -204,8 +204,8 @@ def descreen_halftone_fft(
 
     cy, cx = h // 2, w // 2
     yy, xx = np.ogrid[:h, :w]
-    dist_sq = (yy - cy) ** 2 + (xx - cx) ** 2
-    high_freq_mask = dist_sq > (dc_radius**2)
+    axis_guard = (np.abs(yy - cy) > 4) & (np.abs(xx - cx) > 4)
+    high_freq_mask = ((yy - cy) ** 2 + (xx - cx) ** 2 > (dc_radius**2)) & axis_guard
 
     if np.any(high_freq_mask):
         thresh = float(np.percentile(mag[high_freq_mask], spike_percentile))
@@ -231,3 +231,73 @@ def descreen_halftone_fft(
     ).astype(np.uint8)
 
     return shade_u8, line_map
+
+
+def parse_page_index(filename: str) -> int:
+    """Extract numeric page index from a filename (defaults to 0 if no digits)."""
+    matches = re.findall(r"\d+", Path(filename).stem)
+    return int(matches[-1]) if matches else 0
+
+
+def load_chapter_pages(input_path: Path, dpi: int = 300) -> List[Tuple[str, np.ndarray]]:
+    """Load sorted chapter pages `(name, rgb_uint8)` from an image directory, `.cbz`/`.zip`, or `.pdf`."""
+    input_path = Path(input_path)
+    valid_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+    if input_path.is_dir():
+        files = [
+            p for p in input_path.iterdir() if p.is_file() and p.suffix.lower() in valid_exts
+        ]
+        files.sort(key=lambda p: _natural_sort_key(p.name))
+        pages: List[Tuple[str, np.ndarray]] = []
+        for fpath in files:
+            with Image.open(fpath) as img:
+                pages.append((fpath.name, np.asarray(img.convert("RGB"), dtype=np.uint8)))
+        return pages
+
+    suffix = input_path.suffix.lower()
+    if suffix in {".cbz", ".zip"}:
+        imgs = extract_cbz_pages(input_path)
+        return [(f"page_{i:04d}.png", img) for i, img in enumerate(imgs)]
+    if suffix == ".pdf":
+        imgs = extract_pdf_pages(input_path, dpi=dpi)
+        return [(f"page_{i:04d}.png", img) for i, img in enumerate(imgs)]
+    if suffix in valid_exts:
+        with Image.open(input_path) as img:
+            return [(input_path.name, np.asarray(img.convert("RGB"), dtype=np.uint8))]
+
+    raise ValueError(f"Unsupported input path for chapter ingestion: {input_path}")
+
+
+def descreen_page_image(
+    image: np.ndarray,
+    r_min: int = 18,
+    percentile: float = 99.5,
+    bilateral_d: int = 5,
+    ink_threshold: int = 65,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Combine 2D FFT spectral notch descreening with edge-preserving bilateral smoothing.
+
+    Produces clean continuous-tone shading `I_clean` while keeping ink strokes in `I_line` sharp.
+    """
+    shade_u8, line_map = descreen_halftone_fft(
+        image,
+        dc_radius=r_min,
+        spike_percentile=percentile,
+        ink_threshold=ink_threshold,
+    )
+    try:
+        import cv2  # type: ignore
+
+        smoothed = cv2.bilateralFilter(
+            shade_u8, d=bilateral_d, sigmaColor=24.0, sigmaSpace=float(bilateral_d)
+        )
+        # Preserve sharp dark ink lines and pure white paper margins unblurred
+        gray = image.mean(axis=-1) if image.ndim == 3 else image.astype(np.float32)
+        ink_mask = gray <= ink_threshold
+        paper_mask = gray >= 235
+        clean_u8 = np.where(ink_mask | paper_mask, np.clip(gray, 0, 255).astype(np.uint8), smoothed)
+    except ImportError:
+        clean_u8 = shade_u8
+
+    return clean_u8, line_map

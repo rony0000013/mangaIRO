@@ -7,11 +7,14 @@ from pathlib import Path
 import numpy as np
 
 from mangairo_studio.cli import generate_synthetic_manga_spread_pair, run_demo_pipeline
+from mangairo_studio.model_registry import resolve_model_paths, verify_models_available
 from mangairo_studio.stage1_ingest import (
     compute_page_aspect_ratio,
     descreen_halftone_fft,
+    descreen_page_image,
     detect_and_stitch_double_spread,
     extract_pdf_pages,
+    parse_page_index,
     split_stitched_spread,
 )
 from mangairo_studio.stage2_masks import (
@@ -23,6 +26,8 @@ from mangairo_studio.stage2_masks import (
 )
 from mangairo_studio.stage3_reid import (
     CharacterMemoryBank,
+    DINOv3Extractor,
+    InsightFaceExtractor,
     compute_crop_quality_heuristic,
     compute_reid_fusion_score,
     is_official_color_page,
@@ -35,16 +40,22 @@ from mangairo_studio.stage4_colorize import (
     assign_resolution_bucket,
     compute_multidiffusion_tiles,
     group_panels_into_batches,
+    group_panels_into_scenes,
     route_panel_colorizer_path,
 )
 from mangairo_studio.stage5_composite import (
     composite_zero_bleed_page,
+    compute_character_delta_e2000,
+    compute_edge_ssim,
     compute_mean_bubble_chroma,
     fuse_luminance_line_art,
+    pre_inpaint_sfx_telea,
 )
 from mangairo_studio.stage6_pdf import (
     ChapterBookmark,
     assemble_lossless_r2l_manga_pdf,
+    export_cbz_archive,
+    generate_character_cast_sheet,
     verify_manga_pdf_metadata,
 )
 
@@ -175,11 +186,17 @@ def test_stage4_vram_phases_buckets_and_reinhard_transfer() -> None:
     assert assign_resolution_bucket(1024, 1024) == "large_1024x1024"
 
     jobs = [PanelJob(f"p_{i}", 400, 400, num_characters=1) for i in range(5)]
-    jobs.append(PanelJob("p_crowd", 1024, 1024, num_characters=4))
+    jobs.append(PanelJob("p_crowd", 1536, 1536, num_characters=4))
     batched = group_panels_into_batches(jobs)
-    assert len(batched["small_512x512"]) == 2  # 4 + 1 (max B=4)
-    assert route_panel_colorizer_path(jobs[0]) == "path_a_manganinja_dacon"
-    assert route_panel_colorizer_path(jobs[-1]) == "path_b_sdxl_regional"
+    assert len(batched["small_512x512"]) == 3  # 2 + 2 + 1 (max B=2)
+    assert route_panel_colorizer_path(jobs[0]) == "flux3_klein_single_pass"
+    assert route_panel_colorizer_path(jobs[-1]) == "flux3_klein_multidiffusion_tiled"
+
+    # Scene grouping with DINOv3 similarity >= 0.72
+    e1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    e2 = np.array([0.95, 0.31, 0.0], dtype=np.float32)
+    e3 = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    assert group_panels_into_scenes([e1, e2, e3], sim_threshold=0.72) == [[0, 1], [2]]
 
     tiles = compute_multidiffusion_tiles(1536, 2048, tile_px=1024, overlap_px=256)
     assert len(tiles) >= 4
@@ -236,3 +253,84 @@ def test_end_to_end_cli_demo_pipeline(tmp_path: Path) -> None:
     assert pdf_ver["direction"] == "/R2L"
     assert pdf_ver["page_layout"] == "/TwoPageRight"
     assert pdf_ver["num_pages"] == 2
+
+
+def test_model_registry_and_new_stage_helpers(tmp_path: Path) -> None:
+    paths = resolve_model_paths()
+    assert paths.magiv3_dir.name == "magiv3"
+    avail = verify_models_available()
+    assert "magi_v3" in avail
+    assert "flux3_klein_gguf" in avail
+
+    # Stage 1 helpers
+    assert parse_page_index("chapter_01_page_12.png") < parse_page_index("chapter_01_page_100.png")
+    yy, xx = np.mgrid[0:64, 0:64]
+    halftone = (140.0 + 40.0 * np.sin(2.0 * np.pi * yy / 4.0) * np.sin(2.0 * np.pi * xx / 4.0)).astype(
+        np.uint8
+    )
+    halftone[20:28, 10:50] = 20
+    clean_rgb, line_map = descreen_page_image(halftone)
+    assert clean_rgb.shape == (64, 64)
+    assert line_map.shape == (64, 64)
+
+    # Stage 3 memory bank persistence
+    bank = CharacterMemoryBank()
+    rng = np.random.default_rng(12)
+    vm = rng.normal(size=256).astype(np.float32)
+    vd = rng.normal(size=768).astype(np.float32)
+    vf = rng.normal(size=512).astype(np.float32)
+    schema, _, _ = bank.match_or_register(
+        v_magi=vm,
+        v_dino=vd,
+        v_face=vf,
+        has_face=True,
+    )
+    bank_path = tmp_path / "bank.json"
+    bank.save_to_disk(bank_path)
+    loaded = CharacterMemoryBank.load_from_disk(bank_path)
+    assert schema.character_id in loaded.clusters
+    assert loaded.clusters[schema.character_id].payload.initialized is True
+
+    # Stage 5 Telea pre-inpainting, Edge-SSIM, and Delta E_2000
+    sfx_img = np.full((64, 64, 3), 200, dtype=np.uint8)
+    sfx_img[28:36, 28:36] = 10
+    sfx_mask = np.zeros((64, 64), dtype=np.uint8)
+    sfx_mask[27:37, 27:37] = 1
+    inpainted = pre_inpaint_sfx_telea(sfx_img, sfx_mask)
+    assert float(inpainted[28:36, 28:36].mean()) > 150.0
+
+    gray = np.full((64, 64), 220, dtype=np.uint8)
+    gray[20:44, 20:22] = 10
+    rgb_same = np.stack([gray, gray, gray], axis=-1)
+    assert compute_edge_ssim(gray, rgb_same) >= 0.99
+
+    c1 = np.full((32, 32, 3), [120, 160, 220], dtype=np.uint8)
+    c2 = np.full((32, 32, 3), [122, 160, 218], dtype=np.uint8)
+    m = np.ones((32, 32), dtype=np.uint8)
+    assert compute_character_delta_e2000(c1, m, c2, m) < 2.0
+
+    # Stage 6 CBZ + cast sheet
+    cbz_path = tmp_path / "chapter.cbz"
+    export_cbz_archive([c1, c2], cbz_path)
+    assert cbz_path.exists() and cbz_path.stat().st_size > 0
+    cast_sheet = generate_character_cast_sheet(loaded, width=400, height=560)
+    assert cast_sheet.shape == (560, 400, 3)
+
+
+def test_stage3_onnx_extractors_if_models_present() -> None:
+    paths = resolve_model_paths()
+    rec_path = paths.insightface_buffalo_s_dir / "w600k_mbf.onnx"
+    if not paths.dinov3_onnx_path.exists() or not rec_path.exists():
+        return
+    img = np.full((128, 128, 3), 180, dtype=np.uint8)
+    img[30:90, 40:80] = [210, 170, 140]
+    dino = DINOv3Extractor(paths.models_root)
+    emb = dino.extract(img)
+    assert emb.shape == (768,)
+    assert np.isclose(np.linalg.norm(emb), 1.0, atol=1e-4)
+
+    face_ext = InsightFaceExtractor(paths.models_root)
+    f_emb, _ = face_ext.extract(img, allow_upper_head_fallback=True)
+    if f_emb is not None:
+        assert f_emb.shape == (512,)
+        assert np.isclose(np.linalg.norm(f_emb), 1.0, atol=1e-4)
