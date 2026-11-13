@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from PIL import Image
@@ -92,7 +92,11 @@ def compute_reid_fusion_score(
     )
     sim_face = cosine_similarity(v_face, mu_face) if use_face else 0.0  # type: ignore[arg-type]
 
-    score = 0.55 * sim_magi + 0.30 * sim_dino + (0.15 * sim_face if use_face else 0.0)
+    if use_face:
+        score = 0.55 * sim_magi + 0.30 * sim_dino + 0.15 * sim_face
+    else:
+        # Renormalize active visual weights to [0, 1] when no frontal biometric face is active
+        score = (0.55 / 0.85) * sim_magi + (0.30 / 0.85) * sim_dino
     threshold = 0.52 if is_chibi_or_speaker_linked else 0.78
     return float(score), float(threshold)
 
@@ -153,9 +157,17 @@ class CharacterMemoryBank:
     and `DINOv2` + `InsightFace` extractors when running with `--extra gpu`.
     """
 
-    def __init__(self, ema_alpha: float = 0.10, ema_min_score: float = 0.85) -> None:
+    def __init__(
+        self,
+        ema_alpha: float = 0.10,
+        ema_min_score: float = 0.85,
+        face_threshold: float = 0.74,
+        no_face_threshold: float = 0.68,
+    ) -> None:
         self.ema_alpha = ema_alpha
         self.ema_min_score = ema_min_score
+        self.face_threshold = face_threshold
+        self.no_face_threshold = no_face_threshold
         self.clusters: Dict[str, CharacterClusterRecord] = {}
 
     def match_or_register(
@@ -167,6 +179,7 @@ class CharacterMemoryBank:
         is_chibi_or_speaker_linked: bool = False,
         page_number: int = 1,
         default_hsv_palette: Optional[Dict[str, List[int]]] = None,
+        exclude_ids: Optional[Set[str]] = None,
     ) -> Tuple[CharacterPaletteSchema, bool, float]:
         """Query existing character clusters; update via EMA on high-confidence hit or spawn a new cluster.
 
@@ -175,10 +188,13 @@ class CharacterMemoryBank:
         """
         best_id: Optional[str] = None
         best_score: float = -1.0
-        active_threshold: float = 0.52 if is_chibi_or_speaker_linked else 0.78
+        best_thresh: float = self.no_face_threshold
 
         for cid, rec in self.clusters.items():
-            score, thresh = compute_reid_fusion_score(
+            if exclude_ids and cid in exclude_ids:
+                continue
+            use_face = bool(has_face and rec.has_face_anchor and not is_chibi_or_speaker_linked)
+            score, _ = compute_reid_fusion_score(
                 v_magi=v_magi,
                 v_dino=v_dino,
                 v_face=v_face,
@@ -188,14 +204,22 @@ class CharacterMemoryBank:
                 has_face=has_face and rec.has_face_anchor,
                 is_chibi_or_speaker_linked=is_chibi_or_speaker_linked,
             )
-            active_threshold = thresh
+            cur_thresh = (
+                0.52
+                if is_chibi_or_speaker_linked
+                else (self.face_threshold if use_face else self.no_face_threshold)
+            )
             if score > best_score:
                 best_score = score
                 best_id = cid
+                best_thresh = cur_thresh
 
-        if best_id is not None and best_score >= active_threshold:
+        if best_id is not None and best_score >= best_thresh:
             rec = self.clusters[best_id]
             rec.payload.appearance_count += 1
+            if not rec.has_face_anchor and has_face and v_face is not None:
+                rec.face_centroid = _unit_norm(v_face).tolist()
+                rec.has_face_anchor = True
             if best_score >= self.ema_min_score:
                 rec.magi_centroid = update_ema_centroid(
                     np.asarray(rec.magi_centroid), v_magi, self.ema_alpha
@@ -242,6 +266,50 @@ class CharacterMemoryBank:
         )
         return schema, False, max(0.0, best_score)
 
+    def consolidate_minor_clusters(
+        self,
+        min_major_appearances: int = 3,
+        merge_threshold: float = 0.74,
+    ) -> Dict[str, str]:
+        """Merge low-count profile/action fragments into major recurring character clusters."""
+        majors = [
+            cid for cid, rec in self.clusters.items() if rec.payload.appearance_count >= min_major_appearances
+        ]
+        if not majors:
+            return {}
+        minors = [
+            cid for cid, rec in self.clusters.items() if rec.payload.appearance_count < min_major_appearances
+        ]
+        merge_map: Dict[str, str] = {}
+        for m_cid in minors:
+            m_rec = self.clusters[m_cid]
+            best_target: Optional[str] = None
+            best_sim = -1.0
+            m_magi = np.asarray(m_rec.magi_centroid, dtype=np.float32)
+            m_dino = np.asarray(m_rec.dino_centroid, dtype=np.float32)
+            for maj_cid in majors:
+                maj_rec = self.clusters[maj_cid]
+                s, _ = compute_reid_fusion_score(
+                    v_magi=m_magi,
+                    v_dino=m_dino,
+                    v_face=np.asarray(m_rec.face_centroid, dtype=np.float32) if m_rec.has_face_anchor else None,
+                    mu_magi=np.asarray(maj_rec.magi_centroid, dtype=np.float32),
+                    mu_dino=np.asarray(maj_rec.dino_centroid, dtype=np.float32),
+                    mu_face=np.asarray(maj_rec.face_centroid, dtype=np.float32) if maj_rec.has_face_anchor else None,
+                    has_face=bool(m_rec.has_face_anchor and maj_rec.has_face_anchor),
+                )
+                if s > best_sim:
+                    best_sim = s
+                    best_target = maj_cid
+            if best_target is not None and best_sim >= merge_threshold:
+                merge_map[m_cid] = best_target
+                self.clusters[best_target].payload.appearance_count += m_rec.payload.appearance_count
+                self.clusters[best_target].payload.first_seen_page = min(
+                    self.clusters[best_target].payload.first_seen_page, m_rec.payload.first_seen_page
+                )
+                del self.clusters[m_cid]
+        return merge_map
+
     def save_to_disk(self, store_path: Path) -> Path:
         """Persist cluster centroids and Pydantic character palette schemas to JSON."""
         store_path = Path(store_path)
@@ -282,8 +350,10 @@ class DINOv3Extractor:
         if self._session is None:
             import onnxruntime as ort  # type: ignore
 
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 4
             providers = ["CPUExecutionProvider"]
-            self._session = ort.InferenceSession(str(self.onnx_path), providers=providers)
+            self._session = ort.InferenceSession(str(self.onnx_path), sess_options=opts, providers=providers)
         return self._session
 
     def extract(
@@ -329,8 +399,10 @@ class InsightFaceExtractor:
         if self._rec_session is None:
             import onnxruntime as ort  # type: ignore
 
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 4
             self._rec_session = ort.InferenceSession(
-                str(self.rec_path), providers=["CPUExecutionProvider"]
+                str(self.rec_path), sess_options=opts, providers=["CPUExecutionProvider"]
             )
         return self._rec_session
 
@@ -338,10 +410,16 @@ class InsightFaceExtractor:
         if self._det_session is None:
             import onnxruntime as ort  # type: ignore
 
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 4
             self._det_session = ort.InferenceSession(
-                str(self.det_path), providers=["CPUExecutionProvider"]
+                str(self.det_path), sess_options=opts, providers=["CPUExecutionProvider"]
             )
         return self._det_session
+
+    def page_has_face_candidates(self, page_rgb: np.ndarray, score_thresh: float = 0.25) -> bool:
+        """Fast page-level SCRFD precheck so pages without faces skip per-box 640x640 runs."""
+        return self._has_scrf_response(page_rgb, score_thresh=score_thresh)
 
     def _has_scrf_response(self, crop_rgb: np.ndarray, score_thresh: float = 0.25) -> bool:
         """Check SCRFD `det_500m.onnx` confidence on resized 640x640 crop."""
@@ -361,8 +439,13 @@ class InsightFaceExtractor:
         self,
         char_crop_rgb: np.ndarray,
         allow_upper_head_fallback: bool = True,
+        precomputed_page_has_faces: Optional[bool] = None,
     ) -> Tuple[Optional[np.ndarray], bool]:
-        """Extract 512-d normalized MobileFaceNet embedding from character/head crop."""
+        """Extract 512-d normalized MobileFaceNet embedding from character/head crop.
+
+        Returns `(embedding, has_detected_face)` where `has_detected_face` strictly reflects
+        whether SCRFD detected a real face (never masked by `allow_upper_head_fallback`).
+        """
         arr = np.asarray(char_crop_rgb, dtype=np.uint8)
         if arr.ndim == 2:
             arr = np.stack([arr] * 3, axis=-1)
@@ -372,7 +455,10 @@ class InsightFaceExtractor:
         if arr.shape[0] < 16 or arr.shape[1] < 16:
             return None, False
 
-        has_face = self._has_scrf_response(arr)
+        if precomputed_page_has_faces is False:
+            has_face = False
+        else:
+            has_face = self._has_scrf_response(arr)
         if not has_face and not allow_upper_head_fallback:
             return None, False
 
@@ -390,4 +476,4 @@ class InsightFaceExtractor:
         sess = self._get_rec_session()
         in_name = sess.get_inputs()[0].name
         emb = sess.run(None, {in_name: x})[0][0]
-        return _unit_norm(emb), bool(has_face or allow_upper_head_fallback)
+        return _unit_norm(emb), bool(has_face)

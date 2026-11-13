@@ -262,18 +262,44 @@ def run_demo_pipeline(output_dir: Path) -> Dict[str, object]:
 
 _DEFAULT_PALETTE_HINTS: List[Tuple[str, Dict[str, List[int]]]] = [
     (
-        "dark midnight-blue spiky hair, luminous warm fair skin, amber eyes, crimson-black martial coat",
-        {"hair": [222, 72, 24], "skin": [24, 22, 95], "eyes": [34, 82, 88], "primary_outfit": [354, 78, 68]},
+        "jet-black hair, warm natural peach-tan skin, dark brown eyes, dark indigo-charcoal traditional kimono",
+        {"hair": [220, 35, 14], "skin": [24, 24, 92], "eyes": [25, 45, 28], "primary_outfit": [222, 48, 28]},
     ),
     (
-        "warm silver-ash bob hair, porcelain peach skin, azure blue eyes, cobalt trimmed ivory jacket",
-        {"hair": [212, 18, 82], "skin": [22, 18, 97], "eyes": [210, 76, 86], "primary_outfit": [218, 65, 58]},
+        "dark espresso-brown hair, warm natural tan skin, hazel eyes, muted forest-olive kosode robe",
+        {"hair": [24, 48, 26], "skin": [26, 28, 88], "eyes": [35, 52, 44], "primary_outfit": [110, 42, 34]},
     ),
     (
-        "chestnut brown tousled hair, warm tan skin, emerald green eyes, forest olive cloak",
-        {"hair": [25, 58, 42], "skin": [26, 32, 86], "eyes": [145, 72, 68], "primary_outfit": [132, 48, 42]},
+        "black neatly tied hair, natural warm porcelain skin, dark eyes, warm off-white patterned kimono",
+        {"hair": [210, 15, 16], "skin": [22, 20, 95], "eyes": [28, 35, 24], "primary_outfit": [38, 18, 86]},
+    ),
+    (
+        "dark chestnut hair, natural sunlit tan skin, brown eyes, earthy slate-blue haori jacket",
+        {"hair": [22, 42, 30], "skin": [25, 26, 86], "eyes": [24, 50, 32], "primary_outfit": [210, 42, 40]},
     ),
 ]
+
+
+def _garment_tone_clause(torso_rgb: np.ndarray, char_mask: Optional[np.ndarray]) -> str:
+    """Infer B&W garment lightness so prompts stay faithful to inked vs white robes."""
+    if torso_rgb.size == 0:
+        return "natural muted historical garments"
+    gray = torso_rgb.mean(axis=-1) if torso_rgb.ndim == 3 else torso_rgb
+    h = gray.shape[0]
+    lower = gray[int(h * 0.40) :]
+    if lower.size == 0:
+        lower = gray
+    if char_mask is not None and char_mask.shape[:2] == gray.shape[:2]:
+        m_low = char_mask[int(h * 0.40) :] > 0
+        vals = lower[m_low]
+        mean_l = float(np.mean(vals)) if vals.size >= 16 else float(np.mean(lower))
+    else:
+        mean_l = float(np.mean(lower))
+    if mean_l < 110.0:
+        return "dark charcoal or deep indigo robe"
+    if mean_l > 165.0:
+        return "light cream-ivory patterned kimono"
+    return "muted olive-brown or slate traditional robe"
 
 
 def _make_comparison_strip(bw_img: np.ndarray, color_img: np.ndarray, gap: int = 16) -> np.ndarray:
@@ -318,19 +344,22 @@ def run_chapter_pipeline(
         # Stage 1: Stream pages one-by-one -> FFT halftone descreening -> save Stage-1 cache to disk
         page_names: List[str] = []
         page_shapes: List[Tuple[int, int]] = []
+        raw_gray_stds: List[float] = []
 
         with telemetry.stage("stage1_ingest_and_descreen") as s1_m:
             for p_idx, (name, raw) in enumerate(
                 iter_chapter_pages(Path(input_path), dpi=dpi, max_pages=max_pages)
             ):
                 page_names.append(name)
+                raw_gray = raw if raw.ndim == 2 else raw[..., :3].mean(axis=-1)
+                raw_gray_stds.append(float(np.std(raw_gray)))
                 desc, lmap = descreen_page_image(raw)
                 gray = desc.astype(np.uint8) if desc.ndim == 2 else np.mean(desc[..., :3], axis=-1).astype(np.uint8)
                 lmap_u8 = lmap.astype(np.uint8)
                 page_shapes.append((gray.shape[0], gray.shape[1]))
-                Image.fromarray(gray, mode="L").save(cache_dir / f"gray_{p_idx:04d}.png")
-                Image.fromarray(lmap_u8, mode="L").save(cache_dir / f"lmap_{p_idx:04d}.png")
-                del raw, desc, gray, lmap, lmap_u8
+                Image.fromarray(gray, mode="L").save(cache_dir / f"gray_{p_idx:04d}.png", compress_level=1)
+                Image.fromarray(lmap_u8, mode="L").save(cache_dir / f"lmap_{p_idx:04d}.png", compress_level=1)
+                del raw, raw_gray, desc, gray, lmap, lmap_u8
             gc.collect()
             s1_m.extra["pages_loaded"] = len(page_names)
 
@@ -347,168 +376,308 @@ def run_chapter_pipeline(
 
         panel_records: List[Dict[str, Any]] = []
         char_descriptions: Dict[str, str] = {}
+        char_best_panel: Dict[str, Tuple[float, int]] = {}
 
         with telemetry.stage("stage2_3_perception_and_reid") as s23_m:
             try:
-                for p_idx in range(len(page_names)):
-                    with Image.open(cache_dir / f"gray_{p_idx:04d}.png") as g_im:
-                        gray_page = np.asarray(g_im, dtype=np.uint8)
-                    ph, pw = gray_page.shape[:2]
-                    rgb_page = np.stack([gray_page] * 3, axis=-1)
+                magi_batch = 4
+                for b_start in range(0, len(page_names), magi_batch):
+                    b_end = min(len(page_names), b_start + magi_batch)
+                    batch_grays: List[np.ndarray] = []
+                    batch_rgbs: List[np.ndarray] = []
+                    for p_idx in range(b_start, b_end):
+                        with Image.open(cache_dir / f"gray_{p_idx:04d}.png") as g_im:
+                            g_arr = np.asarray(g_im, dtype=np.uint8)
+                        batch_grays.append(g_arr)
+                        batch_rgbs.append(np.stack([g_arr] * 3, axis=-1))
 
-                    layout = magi.analyze_page(rgb_page, run_ocr=False)
-                    bubble_mask, sfx_dilated, _ = ctd.build_bubble_and_sfx_masks(
-                        gray_page, layout.text_blocks, layout.is_essential_text
-                    )
-                    Image.fromarray((bubble_mask > 0).astype(np.uint8) * 255, mode="L").save(
-                        cache_dir / f"bmask_{p_idx:04d}.png"
-                    )
+                    layouts = magi.analyze_pages_batch(batch_rgbs, run_ocr=False)
 
-                    inpainted_page = (
-                        pre_inpaint_sfx_telea(rgb_page, sfx_dilated)
-                        if int(np.sum(sfx_dilated > 0)) > 0
-                        else rgb_page
-                    )
+                    for local_i, p_idx in enumerate(range(b_start, b_end)):
+                        gray_page = batch_grays[local_i]
+                        rgb_page = batch_rgbs[local_i]
+                        layout = layouts[local_i]
+                        ph, pw = gray_page.shape[:2]
 
-                    is_single_fullpage_fallback = (
-                        len(layout.panels_r2l) == 1
-                        and layout.panels_r2l[0].width >= int(0.92 * pw)
-                        and layout.panels_r2l[0].height >= int(0.92 * ph)
-                    )
-                    page_gray_std = float(np.std(gray_page))
-
-                    char_masks_full: List[np.ndarray] = []
-                    char_ids_page: List[str] = []
-                    valid_char_boxes: List[Any] = []
-                    for c_idx, c_box in enumerate(layout.characters):
-                        if c_box.width < 24 or c_box.height < 32 or c_box.area < 1200:
-                            continue
-                        c_crop = rgb_page[c_box.y1 : c_box.y2, c_box.x1 : c_box.x2]
-                        v_face, has_face = insightface.extract(c_crop, allow_upper_head_fallback=True)
-                        is_speaker_linked = c_idx in layout.speaker_links.values()
-                        # Ignore tiny spurious silhouettes (e.g. small logos/birds on TOC/title pages) without a face
-                        if is_single_fullpage_fallback and not has_face and c_box.area < int(0.08 * pw * ph):
-                            continue
-
-                        cmask = toonout.segment_character_in_box(rgb_page, c_box, bubble_mask=bubble_mask)
-                        char_masks_full.append(cmask)
-                        valid_char_boxes.append(c_box)
-                        m_crop = cmask[c_box.y1 : c_box.y2, c_box.x1 : c_box.x2]
-                        v_magi = layout.character_embeddings[c_idx]
-                        v_dino = dino.extract(c_crop, mask=m_crop)
-
-                        preset_idx = len(memory_bank.clusters) % len(_DEFAULT_PALETTE_HINTS)
-                        desc_hint, default_hsv = _DEFAULT_PALETTE_HINTS[preset_idx]
-                        schema, is_hit, _ = memory_bank.match_or_register(
-                            v_magi=v_magi,
-                            v_dino=v_dino,
-                            v_face=v_face,
-                            has_face=has_face,
-                            is_chibi_or_speaker_linked=is_speaker_linked,
-                            page_number=p_idx + 1,
-                            default_hsv_palette=default_hsv,
+                        bubble_mask, sfx_dilated, _ = ctd.build_bubble_and_sfx_masks(
+                            gray_page, layout.text_blocks, layout.is_essential_text
                         )
-                        if not is_hit and schema.character_id not in char_descriptions:
-                            char_descriptions[schema.character_id] = desc_hint
-                        char_ids_page.append(schema.character_id)
-
-                    for pan_idx, p_box in enumerate(layout.panels_r2l):
-                        r_idx = len(panel_records)
-                        pan_rgb = inpainted_page[p_box.y1 : p_box.y2, p_box.x1 : p_box.x2]
-                        pan_w = p_box.x2 - p_box.x1
-                        pan_h = p_box.y2 - p_box.y1
-                        pan_mask = np.ones((pan_h, pan_w), dtype=np.uint8)
-                        pan_bubble = bubble_mask[p_box.y1 : p_box.y2, p_box.x1 : p_box.x2]
-
-                        pan_char_ids: List[str] = []
-                        pan_char_masks: List[np.ndarray] = []
-                        pan_char_boxes: List[Tuple[int, int, int, int]] = []
-                        for vc_idx, c_box in enumerate(valid_char_boxes):
-                            ix1, iy1 = max(p_box.x1, c_box.x1), max(p_box.y1, c_box.y1)
-                            ix2, iy2 = min(p_box.x2, c_box.x2), min(p_box.y2, c_box.y2)
-                            if ix2 > ix1 and iy2 > iy1:
-                                overlap_area = (ix2 - ix1) * (iy2 - iy1)
-                                if overlap_area >= 0.25 * c_box.area:
-                                    pan_char_ids.append(char_ids_page[vc_idx])
-                                    cm = char_masks_full[vc_idx][p_box.y1 : p_box.y2, p_box.x1 : p_box.x2]
-                                    pan_char_masks.append(cm)
-                                    pan_char_boxes.append(
-                                        (ix1 - p_box.x1, iy1 - p_box.y1, ix2 - p_box.x1, iy2 - p_box.y1)
-                                    )
-
-                        bg_mask, clean_char_masks = compute_panel_background_mask(
-                            pan_mask, pan_bubble, pan_char_masks
+                        Image.fromarray((bubble_mask > 0).astype(np.uint8) * 255, mode="L").save(
+                            cache_dir / f"bmask_{p_idx:04d}.png", compress_level=1
                         )
-                        bg_emb = dino.extract(pan_rgb, mask=bg_mask)
 
-                        # Store tightly cropped character masks on disk-lean bounds (zero full-panel masks)
-                        cropped_cmasks: List[np.ndarray] = [
-                            cm[cb[1] : cb[3], cb[0] : cb[2]].copy()
-                            for cm, cb in zip(clean_char_masks, pan_char_boxes)
-                        ]
+                        inpainted_page = (
+                            pre_inpaint_sfx_telea(rgb_page, sfx_dilated)
+                            if int(np.sum(sfx_dilated > 0)) > 0
+                            else rgb_page
+                        )
 
-                        has_bubbles = bool(np.any(pan_bubble > 0))
-                        bubble_clause = " Keep all speech bubble interiors pure white." if has_bubbles else ""
-                        unique_cids = list(dict.fromkeys(pan_char_ids))
-                        if unique_cids:
-                            char_clauses = "; ".join(
-                                f"{cid}: {char_descriptions.get(cid, _DEFAULT_PALETTE_HINTS[0][0])}"
-                                for cid in unique_cids[:2]
+                        is_single_fullpage_fallback = (
+                            len(layout.panels_r2l) == 1
+                            and layout.panels_r2l[0].width >= int(0.92 * pw)
+                            and layout.panels_r2l[0].height >= int(0.92 * ph)
+                        )
+                        is_low_contrast_divider = is_single_fullpage_fallback and raw_gray_stds[p_idx] < 38.0
+                        page_has_faces = (
+                            False
+                            if is_low_contrast_divider or not layout.characters
+                            else insightface.page_has_face_candidates(rgb_page)
+                        )
+
+                        char_masks_full: List[np.ndarray] = []
+                        char_ids_page: List[str] = []
+                        char_qualities_page: List[float] = []
+                        valid_char_boxes: List[Any] = []
+                        # Track Magi within-page cluster labels -> assigned global IDs to isolate side-by-side characters
+                        local_cluster_to_cid: Dict[int, str] = {}
+                        used_cids_on_page: set[str] = set()
+
+                        for c_idx, c_box in enumerate(layout.characters):
+                            if is_low_contrast_divider:
+                                continue
+                            if c_box.width < 24 or c_box.height < 32 or c_box.area < 1200:
+                                continue
+                            c_crop = rgb_page[c_box.y1 : c_box.y2, c_box.x1 : c_box.x2]
+                            v_face, has_face = insightface.extract(
+                                c_crop,
+                                allow_upper_head_fallback=True,
+                                precomputed_page_has_faces=page_has_faces,
                             )
-                            prompt = (
-                                "Colorize Image 1 strictly preserving every exact ink line, pose, anatomy, composition, "
-                                "and shading from Image 1 in vibrant cel-shaded anime style without adding any new figures, "
-                                f"objects, or speech bubbles.{bubble_clause} Apply palette colors: {char_clauses}."
+                            if is_single_fullpage_fallback and not has_face and c_box.area < int(0.08 * pw * ph):
+                                continue
+
+                            cmask = toonout.segment_character_in_box(rgb_page, c_box, bubble_mask=bubble_mask)
+                            m_crop = cmask[c_box.y1 : c_box.y2, c_box.x1 : c_box.x2]
+                            v_magi = layout.character_embeddings[c_idx]
+                            v_dino = dino.extract(c_crop, mask=m_crop)
+                            q_score = compute_crop_quality_heuristic(c_crop, m_crop, has_frontal_face=has_face)
+
+                            magi_lbl = (
+                                layout.character_cluster_labels[c_idx]
+                                if c_idx < len(layout.character_cluster_labels)
+                                else -1
                             )
-                        else:
-                            prompt = (
-                                "Colorize Image 1 strictly preserving every exact ink line, texture, typography, perspective, "
-                                "and composition from Image 1 in realistic atmospheric color without adding any new figures, "
-                                f"characters, objects, or speech bubbles.{bubble_clause}"
+                            if magi_lbl >= 0 and magi_lbl in local_cluster_to_cid:
+                                cid = local_cluster_to_cid[magi_lbl]
+                                if cid in memory_bank.clusters:
+                                    memory_bank.clusters[cid].payload.appearance_count += 1
+                            else:
+                                exclude = (
+                                    used_cids_on_page - {local_cluster_to_cid[magi_lbl]}
+                                    if magi_lbl >= 0 and magi_lbl in local_cluster_to_cid
+                                    else used_cids_on_page
+                                )
+                                preset_idx = len(memory_bank.clusters) % len(_DEFAULT_PALETTE_HINTS)
+                                base_desc, default_hsv = _DEFAULT_PALETTE_HINTS[preset_idx]
+                                cloth_clause = _garment_tone_clause(c_crop, m_crop)
+                                schema, is_hit, _ = memory_bank.match_or_register(
+                                    v_magi=v_magi,
+                                    v_dino=v_dino,
+                                    v_face=v_face,
+                                    has_face=has_face,
+                                    is_chibi_or_speaker_linked=bool(c_idx in layout.speaker_links.values()),
+                                    page_number=p_idx + 1,
+                                    default_hsv_palette=default_hsv,
+                                    exclude_ids=exclude if len(layout.characters) <= 6 else None,
+                                )
+                                cid = schema.character_id
+                                if not is_hit and cid not in char_descriptions:
+                                    hair_skin = base_desc.rsplit(",", 1)[0]
+                                    char_descriptions[cid] = f"{hair_skin}, {cloth_clause}"
+                                if magi_lbl >= 0:
+                                    local_cluster_to_cid[magi_lbl] = cid
+                                used_cids_on_page.add(cid)
+
+                            char_masks_full.append(cmask)
+                            valid_char_boxes.append(c_box)
+                            char_ids_page.append(cid)
+                            char_qualities_page.append(q_score)
+
+                        for pan_idx, p_box in enumerate(layout.panels_r2l):
+                            r_idx = len(panel_records)
+                            pan_rgb = inpainted_page[p_box.y1 : p_box.y2, p_box.x1 : p_box.x2]
+                            pan_w = p_box.x2 - p_box.x1
+                            pan_h = p_box.y2 - p_box.y1
+                            pan_mask = np.ones((pan_h, pan_w), dtype=np.uint8)
+                            pan_bubble = bubble_mask[p_box.y1 : p_box.y2, p_box.x1 : p_box.x2]
+
+                            pan_char_ids: List[str] = []
+                            pan_char_masks: List[np.ndarray] = []
+                            pan_char_boxes: List[Tuple[int, int, int, int]] = []
+                            pan_char_quals: List[float] = []
+                            for vc_idx, c_box in enumerate(valid_char_boxes):
+                                ix1, iy1 = max(p_box.x1, c_box.x1), max(p_box.y1, c_box.y1)
+                                ix2, iy2 = min(p_box.x2, c_box.x2), min(p_box.y2, c_box.y2)
+                                if ix2 > ix1 and iy2 > iy1:
+                                    overlap_area = (ix2 - ix1) * (iy2 - iy1)
+                                    if overlap_area >= 0.25 * c_box.area:
+                                        pan_char_ids.append(char_ids_page[vc_idx])
+                                        pan_char_quals.append(char_qualities_page[vc_idx])
+                                        cm = char_masks_full[vc_idx][p_box.y1 : p_box.y2, p_box.x1 : p_box.x2]
+                                        pan_char_masks.append(cm)
+                                        pan_char_boxes.append(
+                                            (ix1 - p_box.x1, iy1 - p_box.y1, ix2 - p_box.x1, iy2 - p_box.y1)
+                                        )
+
+                            bg_mask, clean_char_masks = compute_panel_background_mask(
+                                pan_mask, pan_bubble, pan_char_masks
+                            )
+                            bg_emb = dino.extract(pan_rgb, mask=bg_mask)
+
+                            cropped_cmasks: List[np.ndarray] = [
+                                cm[cb[1] : cb[3], cb[0] : cb[2]].copy()
+                                for cm, cb in zip(clean_char_masks, pan_char_boxes)
+                            ]
+
+                            Image.fromarray(pan_rgb.astype(np.uint8), mode="RGB").save(
+                                cache_dir / f"bw_{r_idx:05d}.png", compress_level=1
+                            )
+                            Image.fromarray((bg_mask > 0).astype(np.uint8) * 255, mode="L").save(
+                                cache_dir / f"bg_{r_idx:05d}.png", compress_level=1
                             )
 
-                        Image.fromarray(pan_rgb.astype(np.uint8), mode="RGB").save(
-                            cache_dir / f"bw_{r_idx:05d}.png"
-                        )
-                        Image.fromarray((bg_mask > 0).astype(np.uint8) * 255, mode="L").save(
-                            cache_dir / f"bg_{r_idx:05d}.png"
-                        )
-
-                        panel_records.append(
-                            {
-                                "page_idx": p_idx,
-                                "panel_idx": pan_idx,
-                                "bbox": p_box,
-                                "bw_path": cache_dir / f"bw_{r_idx:05d}.png",
-                                "bg_path": cache_dir / f"bg_{r_idx:05d}.png",
-                                "col_path": cache_dir / f"col_{r_idx:05d}.png",
-                                "bg_emb": bg_emb,
-                                "char_ids": pan_char_ids,
-                                "char_masks_cropped": cropped_cmasks,
-                                "char_boxes": pan_char_boxes,
-                                "prompt": prompt,
-                                "bucket": assign_resolution_bucket(pan_w, pan_h),
-                                "skip_diffusion": bool(
-                                    is_single_fullpage_fallback and not pan_char_ids and page_gray_std < 36.0
-                                ),
-                            }
-                        )
-                    del gray_page, rgb_page, bubble_mask, sfx_dilated, inpainted_page, char_masks_full
+                            is_splash = (pan_w * pan_h) >= int(0.60 * pw * ph)
+                            panel_records.append(
+                                {
+                                    "page_idx": p_idx,
+                                    "panel_idx": pan_idx,
+                                    "bbox": p_box,
+                                    "bw_path": cache_dir / f"bw_{r_idx:05d}.png",
+                                    "bg_path": cache_dir / f"bg_{r_idx:05d}.png",
+                                    "col_path": cache_dir / f"col_{r_idx:05d}.png",
+                                    "bg_emb": bg_emb,
+                                    "char_ids": pan_char_ids,
+                                    "char_quals": pan_char_quals,
+                                    "char_masks_cropped": cropped_cmasks,
+                                    "char_boxes": pan_char_boxes,
+                                    "has_bubbles": bool(np.any(pan_bubble > 0)),
+                                    "max_side": max_side if is_splash else min(max_side, 640),
+                                    "prompt": "",
+                                    "bucket": assign_resolution_bucket(pan_w, pan_h),
+                                    "skip_diffusion": bool(is_low_contrast_divider),
+                                }
+                            )
+                    del batch_grays, batch_rgbs
             finally:
                 magi.unload()
                 vram_mgr.teardown_active_phase()
                 gc.collect()
 
-            scene_groups = group_panels_into_scenes([rec["bg_emb"] for rec in panel_records], sim_threshold=0.85)
+            # Consolidate fragmented single/profile clusters into recurring major characters
+            merge_map = memory_bank.consolidate_minor_clusters(min_major_appearances=3, merge_threshold=0.74)
+            for r_idx, rec in enumerate(panel_records):
+                if merge_map:
+                    rec["char_ids"] = [merge_map.get(cid, cid) for cid in rec["char_ids"]]
+                solo_bonus = 0.25 if len(set(rec["char_ids"])) == 1 else 0.0
+                for cid, q_val in zip(rec["char_ids"], rec["char_quals"]):
+                    if rec["skip_diffusion"]:
+                        continue
+                    prev = char_best_panel.get(cid)
+                    score = float(q_val) + solo_bonus
+                    if prev is None or score > prev[0]:
+                        char_best_panel[cid] = (score, r_idx)
+
+            scene_groups = group_panels_into_scenes([rec["bg_emb"] for rec in panel_records], sim_threshold=0.68)
             panel_to_scene: Dict[int, int] = {}
             for s_idx, member_idxs in enumerate(scene_groups):
                 for m_idx in member_idxs:
                     panel_to_scene[m_idx] = s_idx
             for rec in panel_records:
                 rec["bg_emb"] = None
+                rec["char_quals"] = []
             s23_m.extra["panels_detected"] = len(panel_records)
             s23_m.extra["scenes_grouped"] = len(scene_groups)
             s23_m.extra["characters_tracked"] = len(memory_bank.clusters)
+            s23_m.extra["clusters_consolidated"] = len(merge_map)
+
+        def _build_panel_prompt(
+            char_ids: Sequence[str], has_bubbles: bool, descriptions: Dict[str, str]
+        ) -> str:
+            bubble_clause = " Keep all speech bubble interiors pure white." if has_bubbles else ""
+            unique_cids = list(dict.fromkeys(char_ids))
+            if unique_cids:
+                char_clauses = "; ".join(
+                    f"{cid}: {descriptions.get(cid, _DEFAULT_PALETTE_HINTS[0][0])}"
+                    for cid in unique_cids[:2]
+                )
+                return (
+                    "Colorize Image 1 strictly preserving every exact ink line, pose, anatomy, composition, "
+                    "and shading from Image 1 without adding, removing, or blending any new figures, faces, "
+                    f"or speech bubbles.{bubble_clause} Fully colorize all garments, hair highlights, and skin seamlessly. "
+                    f"Character palette lock: {char_clauses}."
+                )
+            return (
+                "Colorize Image 1 strictly preserving every exact ink line, texture, typography, perspective, "
+                "and composition from Image 1 in cohesive natural historical ink-and-watercolor tones (realistic "
+                "dark hair, warm natural skin if human features appear, earthen wood, foliage, and sky) without "
+                f"adding new figures, objects, or speech bubbles.{bubble_clause}"
+            )
+
+        def _classify_observed_char_palette(
+            col_crop: np.ndarray,
+            box: Tuple[int, int, int, int],
+            char_mask: Optional[np.ndarray] = None,
+            fallback_desc: str = "",
+        ) -> str:
+            x1, y1, x2, y2 = box
+            crop = col_crop[y1:y2, x1:x2]
+            if crop.ndim != 3 or crop.shape[0] < 8 or crop.shape[1] < 8:
+                return ""
+            rgb = crop.astype(np.float32)
+            luma = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+            h, w = rgb.shape[:2]
+            fg = (char_mask[:h, :w] > 0) if (char_mask is not None and char_mask.shape[:2] == (h, w) and int(np.sum(char_mask > 0)) >= 40) else np.ones((h, w), dtype=bool)
+
+            top_end = max(2, h // 3)
+            hair_zone = rgb[:top_end, :]
+            hair_fg = fg[:top_end, :]
+            hair_luma = luma[:top_end, :]
+            hair_mask = hair_fg & (hair_luma >= 8.0) & (hair_luma <= 95.0)
+            hair_desc = "jet-black hair"
+            if int(np.sum(hair_mask)) >= 16:
+                hr, hg, hb = np.median(hair_zone[hair_mask], axis=0)
+                if hr - hb > 18 and hr > 55:
+                    hair_desc = "warm chestnut-brown hair"
+                elif max(hr, hg, hb) > 80 and abs(hr - hb) < 12:
+                    hair_desc = "charcoal-grey hair"
+                elif hr - hb > 8 and hr > 42:
+                    hair_desc = "dark espresso-brown hair"
+
+            bot_start = min(h - 1, int(h * 0.35))
+            torso = rgb[bot_start:, :]
+            torso_fg = fg[bot_start:, :]
+            tluma = luma[bot_start:, :]
+            skin_like = (torso[..., 0] > torso[..., 1] + 8) & (torso[..., 0] > torso[..., 2] + 20) & (tluma > 95) & (tluma < 225)
+            garment_mask = torso_fg & (tluma >= 32.0) & (tluma <= 236.0) & (~skin_like)
+            garment_desc = ""
+            if int(np.sum(garment_mask)) >= 24:
+                gr, gg, gb = np.median(torso[garment_mask], axis=0)
+                gl = 0.299 * gr + 0.587 * gg + 0.114 * gb
+                c_max = max(gr, gg, gb)
+                c_min = min(gr, gg, gb)
+                sat = (c_max - c_min) / max(c_max, 1.0)
+                if sat < 0.14:
+                    garment_desc = "warm off-white linen kimono" if gl > 165 else (
+                        "charcoal-slate kimono" if gl < 95 else "muted taupe-grey kimono"
+                    )
+                elif gg >= gr + 6 and gg >= gb + 6:
+                    garment_desc = "deep forest-green kimono" if gl < 115 else "muted moss-olive kimono"
+                elif gb >= gr + 8 and gb >= gg + 2:
+                    garment_desc = "dark indigo-blue kimono" if gl < 120 else "slate-indigo kimono"
+                elif gr >= gg + 18 and gr >= gb + 18:
+                    garment_desc = "burgundy-crimson kimono" if gl < 115 else "terracotta-russet kimono"
+                elif gr >= gb + 12:
+                    garment_desc = "warm beige-tan kimono" if gl > 155 else "earth-brown kimono"
+                else:
+                    garment_desc = "muted historical kimono"
+            if not garment_desc and fallback_desc:
+                parts = [p.strip() for p in fallback_desc.split(",") if p.strip()]
+                if parts:
+                    garment_desc = parts[-1]
+            return f"{hair_desc}, natural warm skin" + (f", {garment_desc}" if garment_desc else "")
+
+        for rec in panel_records:
+            rec["prompt"] = _build_panel_prompt(rec["char_ids"], rec["has_bubbles"], char_descriptions)
 
         def _extract_char_ref(col_crop: np.ndarray, box: Tuple[int, int, int, int]) -> np.ndarray:
             x1, y1, x2, y2 = box
@@ -532,47 +701,63 @@ def run_chapter_pipeline(
         scene_anchor_crops: Dict[int, np.ndarray] = {}
         panel_done: List[bool] = [False] * len(panel_records)
 
+        def _record_char_anchors(rec: Dict[str, Any], col_crop: np.ndarray) -> None:
+            cmasks = rec.get("char_masks_cropped", [])
+            for c_pos, (cid, cbox) in enumerate(zip(rec["char_ids"], rec["char_boxes"])):
+                x1, y1, x2, y2 = cbox
+                if cid not in char_anchor_crops and x2 - x1 >= 16 and y2 - y1 >= 16:
+                    crop = _extract_char_ref(col_crop, cbox)
+                    char_anchor_crops[cid] = crop
+                    cmask = cmasks[c_pos] if c_pos < len(cmasks) else None
+                    observed_desc = _classify_observed_char_palette(
+                        col_crop, cbox, cmask, fallback_desc=char_descriptions.get(cid, "")
+                    )
+                    if observed_desc:
+                        char_descriptions[cid] = observed_desc
+                    ref_img_path = refs_out_dir / f"{cid}_ref.png"
+                    Image.fromarray(crop).save(ref_img_path, compress_level=1)
+                    if cid in memory_bank.clusters:
+                        memory_bank.clusters[cid].payload.canonical_ref_image_path = str(ref_img_path)
+
+        def _run_colorize_pass(pass_indices: List[int]) -> None:
+            if not pass_indices:
+                return
+
+            def _on_chunk_complete(start: int, end: int, chunk_outs: List[np.ndarray]) -> None:
+                for idx, col_crop in zip(pass_indices[start:end], chunk_outs):
+                    rec = panel_records[idx]
+                    Image.fromarray(col_crop, mode="RGB").save(rec["col_path"], compress_level=1)
+                    panel_done[idx] = True
+                    _record_char_anchors(rec, col_crop)
+
+            colorizer.colorize_batch(
+                line_art_images=[panel_records[i]["bw_path"] for i in pass_indices],
+                prompts=[panel_records[i]["prompt"] for i in pass_indices],
+                reference_lists=[[] for _ in pass_indices],
+                max_side=max_side,
+                seeds=[seed + i for i in pass_indices],
+                max_sides=[panel_records[i]["max_side"] for i in pass_indices],
+                chunk_size=48,
+                on_chunk_complete=_on_chunk_complete,
+            )
+
+        gc.collect()
         with telemetry.stage("stage4_colorization") as s4_m:
             try:
                 t_p1 = time.perf_counter()
-                pass1_indices = [
-                    idx
-                    for idx, rec in enumerate(panel_records)
-                    if not rec["skip_diffusion"]
-                    and (rec["page_idx"] == 0 or scene_groups[panel_to_scene[idx]][0] == idx)
-                ]
+                # Pass 1 runs ONLY canonical character anchors (1 best panel per character) + non-character scene openers
+                pass1_set = {p_idx for _, p_idx in char_best_panel.values()}
+                for member_idxs in scene_groups:
+                    first_idx = member_idxs[0]
+                    if not panel_records[first_idx]["skip_diffusion"] and not panel_records[first_idx]["char_ids"]:
+                        pass1_set.add(first_idx)
+                pass1_indices = sorted(
+                    idx for idx in pass1_set if 0 <= idx < len(panel_records) and not panel_records[idx]["skip_diffusion"]
+                )
                 if not pass1_indices:
                     pass1_indices = [idx for idx, rec in enumerate(panel_records) if not rec["skip_diffusion"]][:1]
 
-                if pass1_indices:
-                    batch_sz = 64
-                    for b_start in range(0, len(pass1_indices), batch_sz):
-                        chunk_idxs = pass1_indices[b_start : b_start + batch_sz]
-                        p1_outs = colorizer.colorize_batch(
-                            line_art_images=[_load_rgb(panel_records[i]["bw_path"]) for i in chunk_idxs],
-                            prompts=[panel_records[i]["prompt"] for i in chunk_idxs],
-                            reference_lists=[[] for _ in chunk_idxs],
-                            max_side=max_side,
-                            seeds=[seed + i for i in chunk_idxs],
-                        )
-                        for idx, col_crop in zip(chunk_idxs, p1_outs):
-                            rec = panel_records[idx]
-                            Image.fromarray(col_crop, mode="RGB").save(rec["col_path"])
-                            panel_done[idx] = True
-                            s_idx = panel_to_scene[idx]
-                            if not rec["char_ids"]:
-                                scene_anchor_crops.setdefault(s_idx, col_crop)
-                            for cid, cbox in zip(rec["char_ids"], rec["char_boxes"]):
-                                x1, y1, x2, y2 = cbox
-                                if cid not in char_anchor_crops and x2 - x1 >= 16 and y2 - y1 >= 16:
-                                    crop = _extract_char_ref(col_crop, cbox)
-                                    char_anchor_crops[cid] = crop
-                                    ref_img_path = refs_out_dir / f"{cid}_ref.png"
-                                    Image.fromarray(crop).save(ref_img_path)
-                                    if cid in memory_bank.clusters:
-                                        memory_bank.clusters[cid].payload.canonical_ref_image_path = str(ref_img_path)
-                        del p1_outs
-                        gc.collect()
+                _run_colorize_pass(pass1_indices)
                 s4_m.extra["pass1_panels"] = len(pass1_indices)
                 s4_m.extra["pass1_sec"] = round(time.perf_counter() - t_p1, 3)
 
@@ -580,50 +765,11 @@ def run_chapter_pipeline(
                 pass2_indices = [
                     i for i in range(len(panel_records)) if not panel_done[i] and not panel_records[i]["skip_diffusion"]
                 ]
-                if pass2_indices:
-                    # Process Pass 2 in disk-backed batches of <= 64 panels for flat peak RAM
-                    batch_sz = 64
-                    for b_start in range(0, len(pass2_indices), batch_sz):
-                        chunk_idxs = pass2_indices[b_start : b_start + batch_sz]
-                        ref_lists_p2: List[List[np.ndarray]] = []
-                        for idx in chunk_idxs:
-                            rec = panel_records[idx]
-                            refs: List[np.ndarray] = []
-                            seen_cids = set()
-                            for cid in rec["char_ids"]:
-                                if cid in char_anchor_crops and cid not in seen_cids:
-                                    refs.append(char_anchor_crops[cid])
-                                    seen_cids.add(cid)
-                            s_idx = panel_to_scene[idx]
-                            if not refs and s_idx in scene_anchor_crops:
-                                refs.append(scene_anchor_crops[s_idx])
-                            ref_lists_p2.append(refs[:2])
+                for idx in pass2_indices:
+                    rec = panel_records[idx]
+                    rec["prompt"] = _build_panel_prompt(rec["char_ids"], rec["has_bubbles"], char_descriptions)
 
-                        p2_outs = colorizer.colorize_batch(
-                            line_art_images=[_load_rgb(panel_records[i]["bw_path"]) for i in chunk_idxs],
-                            prompts=[panel_records[i]["prompt"] for i in chunk_idxs],
-                            reference_lists=ref_lists_p2,
-                            max_side=max_side,
-                            seeds=[seed + i for i in chunk_idxs],
-                        )
-                        for idx, col_crop in zip(chunk_idxs, p2_outs):
-                            rec = panel_records[idx]
-                            Image.fromarray(col_crop, mode="RGB").save(rec["col_path"])
-                            panel_done[idx] = True
-                            s_idx = panel_to_scene[idx]
-                            if not rec["char_ids"]:
-                                scene_anchor_crops.setdefault(s_idx, col_crop)
-                            for cid, cbox in zip(rec["char_ids"], rec["char_boxes"]):
-                                x1, y1, x2, y2 = cbox
-                                if cid not in char_anchor_crops and x2 - x1 >= 16 and y2 - y1 >= 16:
-                                    crop = _extract_char_ref(col_crop, cbox)
-                                    char_anchor_crops[cid] = crop
-                                    ref_img_path = refs_out_dir / f"{cid}_ref.png"
-                                    Image.fromarray(crop).save(ref_img_path)
-                                    if cid in memory_bank.clusters:
-                                        memory_bank.clusters[cid].payload.canonical_ref_image_path = str(ref_img_path)
-                        del p2_outs, ref_lists_p2
-                        gc.collect()
+                _run_colorize_pass(pass2_indices)
                 s4_m.extra["pass2_panels"] = len(pass2_indices)
                 s4_m.extra["pass2_sec"] = round(time.perf_counter() - t_p2, 3)
                 s4_m.extra["skipped_divider_panels"] = sum(1 for r in panel_records if r["skip_diffusion"])
@@ -654,7 +800,7 @@ def run_chapter_pipeline(
                         anchor_bg_mask=anchor_bg_mask,
                         blend_weight=0.25,
                     )
-                    Image.fromarray(updated, mode="RGB").save(panel_records[m_idx]["col_path"])
+                    Image.fromarray(updated, mode="RGB").save(panel_records[m_idx]["col_path"], compress_level=1)
             s4_m.extra["reinhard_sec"] = round(time.perf_counter() - t_reinhard, 3)
 
         # Stage 5: Stream page-by-page line-art fusion & zero-bleed bubble compositing
@@ -662,6 +808,10 @@ def run_chapter_pipeline(
         bubble_chromas: List[float] = []
         edge_ssims: List[float] = []
         delta_es: Dict[str, float] = {}
+
+        panels_by_page: Dict[int, List[int]] = {}
+        for r_idx, rec in enumerate(panel_records):
+            panels_by_page.setdefault(rec["page_idx"], []).append(r_idx)
 
         with telemetry.stage("stage5_fusion_and_composite") as s5_m:
             char_samples_for_delta_e: Dict[str, List[Tuple[np.ndarray, np.ndarray]]] = {}
@@ -677,48 +827,58 @@ def run_chapter_pipeline(
                 h, w = orig_rgb.shape[:2]
                 page_color = orig_rgb.copy()
 
-                for r_idx, rec in enumerate(panel_records):
-                    if rec["page_idx"] != p_idx or not panel_done[r_idx]:
-                        continue
-                    col_crop = _load_rgb(rec["col_path"])
+                any_colored_panel = False
+                panel_union = np.zeros((h, w), dtype=np.uint8)
+                for r_idx in panels_by_page.get(p_idx, []):
+                    rec = panel_records[r_idx]
                     b = rec["bbox"]
+                    panel_union[b.y1 : b.y2, b.x1 : b.x2] = 1
+                    if not panel_done[r_idx]:
+                        continue
+                    any_colored_panel = True
+                    col_crop = _load_rgb(rec["col_path"])
                     page_color[b.y1 : b.y2, b.x1 : b.x2] = col_crop
                     for cid, cbox, cropped_cm in zip(rec["char_ids"], rec["char_boxes"], rec["char_masks_cropped"]):
                         x1, y1, x2, y2 = cbox
-                        if x2 > x1 and y2 > y1 and int(np.sum(cropped_cm > 0)) > 16:
+                        if (
+                            len(char_samples_for_delta_e.get(cid, [])) < 6
+                            and x2 > x1
+                            and y2 > y1
+                            and int(np.sum(cropped_cm > 0)) > 16
+                        ):
                             char_samples_for_delta_e.setdefault(cid, []).append(
                                 (col_crop[y1:y2, x1:x2].copy(), cropped_cm)
                             )
                     rec["char_masks_cropped"] = []
 
-                panel_union = np.zeros((h, w), dtype=np.uint8)
-                for rec in panel_records:
-                    if rec["page_idx"] == p_idx:
-                        b = rec["bbox"]
-                        panel_union[b.y1 : b.y2, b.x1 : b.x2] = 1
-                gutter_mask = ((panel_union == 0) & (gray_page >= 235)).astype(np.uint8)
-
-                fused = fuse_luminance_line_art(page_color, lmap, gamma=1.15)
-                final_page = composite_zero_bleed_page(
-                    orig_high_dpi=orig_rgb,
-                    fused_color_rgb=fused,
-                    bubble_mask=bmask,
-                    gutter_mask=gutter_mask,
-                )
+                if any_colored_panel:
+                    gutter_mask = ((panel_union == 0) & (gray_page >= 235)).astype(np.uint8)
+                    fused = fuse_luminance_line_art(page_color, lmap, gamma=1.15)
+                    final_page = composite_zero_bleed_page(
+                        orig_high_dpi=orig_rgb,
+                        fused_color_rgb=fused,
+                        bubble_mask=bmask,
+                        gutter_mask=gutter_mask,
+                    )
+                    del fused, gutter_mask
+                else:
+                    final_page = orig_rgb
 
                 cab = compute_mean_bubble_chroma(final_page, bmask)
-                essim = compute_edge_ssim(gray_page, final_page, bubble_mask=bmask)
+                essim = compute_edge_ssim(gray_page, final_page, bubble_mask=bmask) if any_colored_panel else 1.0
                 bubble_chromas.append(cab)
                 edge_ssims.append(essim)
 
                 out_page_path = pages_out_dir / f"page_{p_idx + 1:03d}_color.png"
-                Image.fromarray(final_page, mode="RGB").save(out_page_path)
+                Image.fromarray(final_page, mode="RGB").save(out_page_path, compress_level=1)
                 color_page_paths.append(out_page_path)
 
                 strip = _make_comparison_strip(orig_rgb, final_page)
-                Image.fromarray(strip, mode="RGB").save(comp_out_dir / f"comparison_page_{p_idx + 1:03d}.png")
+                Image.fromarray(strip, mode="RGB").save(
+                    comp_out_dir / f"comparison_page_{p_idx + 1:03d}.png", compress_level=1
+                )
 
-                del gray_page, lmap, bmask, orig_rgb, page_color, fused, final_page, strip
+                del gray_page, lmap, bmask, orig_rgb, page_color, final_page, strip, panel_union
 
             # Cross-page Delta E_2000 for recurring characters
             for cid, samples in char_samples_for_delta_e.items():

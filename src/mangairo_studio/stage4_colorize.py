@@ -286,64 +286,64 @@ class Flux3KleinColorizer:
 
     def colorize_batch(
         self,
-        line_art_images: List[np.ndarray],
+        line_art_images: Sequence[Any],
         prompts: List[str],
         reference_lists: Optional[List[List[np.ndarray]]] = None,
         max_side: int = 768,
         seeds: Optional[List[int]] = None,
+        max_sides: Optional[List[int]] = None,
+        chunk_size: int = 48,
+        on_chunk_complete: Optional[Any] = None,
     ) -> List[np.ndarray]:
-        """Execute Stage 4A -> Stage 4B -> Stage 4C end-to-end across a batch of panels/sheets."""
+        """Execute Stage 4A -> Stage 4B -> Stage 4C end-to-end across a batch of panels/sheets.
+
+        `line_art_images` items may be RGB/gray `np.ndarray` or filesystem paths loaded lazily per chunk.
+        When `on_chunk_complete(start, end, chunk_outputs)` is provided, chunks are streamed without
+        retaining all decoded images in RAM.
+        """
         if not line_art_images:
             return []
         if len(line_art_images) != len(prompts):
             raise ValueError("line_art_images and prompts must have equal length.")
 
-        import comfy.model_management as mm  # type: ignore
-        import comfy.samplers  # type: ignore
-        import comfy.sd  # type: ignore
-        import torch  # type: ignore
-        from comfy_extras.nodes_custom_sampler import Noise_RandomNoise, SamplerCustomAdvanced  # type: ignore
-        from comfy_extras.nodes_edit_model import ReferenceLatent  # type: ignore
-        from comfy_extras.nodes_flux import Flux2Scheduler  # type: ignore
-
-        # Stage 4A: Encode all prompts with Qwen3-VL-4B INT8 and offload immediately
+        # Stage 4A: Encode all prompts once with Qwen3-VL-4B INT8 and offload immediately
         prompt_conds = self._encode_prompts_stage4a(prompts)
 
-        chunk_size = 128
-        if len(line_art_images) > chunk_size:
-            all_outputs: List[np.ndarray] = []
-            for start in range(0, len(line_art_images), chunk_size):
-                end = min(len(line_art_images), start + chunk_size)
-                sub_refs = reference_lists[start:end] if reference_lists else None
-                sub_seeds = seeds[start:end] if seeds else None
-                all_outputs.extend(
-                    self._colorize_encoded_chunk(
-                        line_art_images=line_art_images[start:end],
-                        prompt_conds=prompt_conds[start:end],
-                        reference_lists=sub_refs,
-                        max_side=max_side,
-                        seeds=sub_seeds,
-                    )
-                )
-            return all_outputs
-
-        return self._colorize_encoded_chunk(
-            line_art_images=line_art_images,
-            prompt_conds=prompt_conds,
-            reference_lists=reference_lists,
-            max_side=max_side,
-            seeds=seeds,
-        )
+        eff_chunk = max(1, int(chunk_size))
+        all_outputs: List[np.ndarray] = []
+        for start in range(0, len(line_art_images), eff_chunk):
+            end = min(len(line_art_images), start + eff_chunk)
+            sub_refs = reference_lists[start:end] if reference_lists else None
+            sub_seeds = seeds[start:end] if seeds else None
+            sub_sides = max_sides[start:end] if max_sides else None
+            chunk_outs = self._colorize_encoded_chunk(
+                line_art_images=list(line_art_images[start:end]),
+                prompt_conds=prompt_conds[start:end],
+                reference_lists=sub_refs,
+                max_side=max_side,
+                seeds=sub_seeds,
+                max_sides=sub_sides,
+            )
+            for p_idx in range(start, end):
+                prompt_conds[p_idx] = None  # type: ignore[call-overload]
+            if on_chunk_complete is not None:
+                on_chunk_complete(start, end, chunk_outs)
+            else:
+                all_outputs.extend(chunk_outs)
+            del chunk_outs
+            gc.collect()
+        return all_outputs
 
     def _colorize_encoded_chunk(
         self,
-        line_art_images: List[np.ndarray],
+        line_art_images: List[Any],
         prompt_conds: List[Tuple[Any, Any]],
         reference_lists: Optional[List[List[np.ndarray]]],
         max_side: int,
         seeds: Optional[List[int]],
+        max_sides: Optional[List[int]] = None,
     ) -> List[np.ndarray]:
-        """Run Stage 4B (VAE encode) -> Stage 4C (DiT sample) -> VAE decode for a chunk <= 128 items."""
+        """Run Stage 4B (VAE encode) -> Stage 4C (DiT sample) -> VAE decode for a chunk <= 48 items."""
         import comfy.model_management as mm  # type: ignore
         import comfy.samplers  # type: ignore
         import comfy.sd  # type: ignore
@@ -368,16 +368,22 @@ class Flux3KleinColorizer:
 
         prepared_items: List[Tuple[int, int, int, int, Any, Any]] = []
         with torch.inference_mode():
-            for idx, (img_arr, (pos, neg)) in enumerate(zip(line_art_images, prompt_conds)):
+            for idx, (img_item, (pos, neg)) in enumerate(zip(line_art_images, prompt_conds)):
+                if isinstance(img_item, (str, Path)):
+                    with Image.open(img_item) as im:
+                        img_arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                else:
+                    img_arr = img_item
                 orig_h, orig_w = img_arr.shape[:2]
-                tw, th = _snap_to_multiple_of_16(orig_w, orig_h, max_side=max_side)
+                cur_max_side = max_sides[idx] if max_sides and idx < len(max_sides) else max_side
+                tw, th = _snap_to_multiple_of_16(orig_w, orig_h, max_side=cur_max_side)
 
                 pos_cur, neg_cur = pos, neg
                 refs = reference_lists[idx] if reference_lists and idx < len(reference_lists) else []
                 # Image 1 is always the target line-art / grayscale image to preserve structure
                 all_ref_imgs = [img_arr] + list(refs)
                 for r_idx, r_img in enumerate(all_ref_imgs):
-                    rw, rh = _snap_to_multiple_of_16(r_img.shape[1], r_img.shape[0], max_side=max_side)
+                    rw, rh = _snap_to_multiple_of_16(r_img.shape[1], r_img.shape[0], max_side=cur_max_side)
                     r_tensor = _rgb_to_flux_tensor(r_img, tw if r_idx == 0 else rw, th if r_idx == 0 else rh)
                     r_latent = vae.encode(r_tensor[..., :3])
                     pos_cur = ReferenceLatent.execute(pos_cur, {"samples": r_latent})[0]
@@ -419,7 +425,7 @@ class Flux3KleinColorizer:
                         latent_image={"samples": empty_latent},
                     )
                     sampled_latents.append((orig_w, orig_h, out_denoised["samples"].detach().cpu()))
-                    del pos_cur, neg_cur, guider
+                    del pos_cur, neg_cur, guider, empty_latent, sigmas, noise_obj, out_denoised
         finally:
             del prepared_items, unet
             mm.unload_all_models()

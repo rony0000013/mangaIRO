@@ -92,87 +92,81 @@ def flood_fill_speech_bubble_mask(
     ink_contour_threshold: int = 90,
     max_component_pixels: Optional[int] = None,
 ) -> np.ndarray:
-    """Flood-fill closed white speech balloons from text centroids + keep interior crisp text.
+    """Flood-fill closed white speech balloons from text centroids via OpenCV C++ floodFill.
 
     Returns binary mask `M_bubble` in `{0, 1}` of shape `(H, W)` (`uint8`).
     """
+    import cv2  # type: ignore
+
     gray = gray_page.mean(axis=-1) if gray_page.ndim == 3 else gray_page
     h, w = gray.shape[:2]
     mask = np.zeros((h, w), dtype=np.uint8)
 
+    # Binarize paper (> ink_contour_threshold -> 255, dark contour/ink -> 0) and pad by 1px to detect border leaks
+    bright = (gray > ink_contour_threshold).astype(np.uint8) * 255
+    padded_bright = np.pad(bright, 1, mode="constant", constant_values=128)
+
     for sx, sy in text_seeds:
         if not (0 <= sx < w and 0 <= sy < h):
             continue
-        # If seed lands directly on a dark ink character pixel inside a bubble, search small window for white paper
         start_x, start_y = sx, sy
         if gray[start_y, start_x] <= ink_contour_threshold:
             found = False
             for r in range(1, 16):
-                for dy in range(-r, r + 1):
-                    for dx in range(-r, r + 1):
-                        ny, nx = sy + dy, sx + dx
-                        if 0 <= ny < h and 0 <= nx < w and gray[ny, nx] > ink_contour_threshold:
-                            start_y, start_x = ny, nx
-                            found = True
-                            break
-                    if found:
-                        break
-                if found:
+                y0, y1 = max(0, sy - r), min(h, sy + r + 1)
+                x0, x1 = max(0, sx - r), min(w, sx + r + 1)
+                ys_loc, xs_loc = np.where(gray[y0:y1, x0:x1] > ink_contour_threshold)
+                if ys_loc.size > 0:
+                    start_y = y0 + int(ys_loc[0])
+                    start_x = x0 + int(xs_loc[0])
+                    found = True
                     break
             if not found:
                 continue
 
-        visited = np.zeros((h, w), dtype=bool)
-        q: deque[Tuple[int, int]] = deque([(start_y, start_x)])
-        visited[start_y, start_x] = True
-        component: List[Tuple[int, int]] = []
-        leaked_to_border = False
+        ff_mask = np.zeros((h + 4, w + 4), dtype=np.uint8)
+        ff_flags = 4 | cv2.FLOODFILL_MASK_ONLY | (255 << 8)
+        _, _, _, rect = cv2.floodFill(
+            padded_bright,
+            ff_mask,
+            (start_x + 1, start_y + 1),
+            255,
+            loDiff=0,
+            upDiff=0,
+            flags=ff_flags,
+        )
+        rx, ry, rw, rh = rect
+        # Remove 1px border offset back to image coordinates
+        comp_pad = ff_mask[2 : h + 2, 2 : w + 2] > 0
+        comp_area = int(np.count_nonzero(comp_pad))
+        if comp_area == 0:
+            continue
+        if max_component_pixels is not None and comp_area > max_component_pixels:
+            continue
+        # Reject components touching the page boundary (unclosed region leak)
+        if rx <= 1 or ry <= 1 or (rx + rw - 1) >= w or (ry + rh - 1) >= h:
+            continue
 
-        while q:
-            cy, cx = q.popleft()
-            component.append((cy, cx))
-            if cy == 0 or cy == h - 1 or cx == 0 or cx == w - 1:
-                leaked_to_border = True
-                break
-            if max_component_pixels is not None and len(component) > max_component_pixels:
-                leaked_to_border = True
-                break
-            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-                if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx]:
-                    if gray[ny, nx] > ink_contour_threshold:
-                        visited[ny, nx] = True
-                        q.append((ny, nx))
-
-        if not leaked_to_border and component:
-            ys, xs = zip(*component)
-            comp_mask = np.zeros((h, w), dtype=np.uint8)
-            comp_mask[ys, xs] = 1
-            y_min, y_max = min(ys), max(ys)
-            x_min, x_max = min(xs), max(xs)
-            for row in range(y_min, y_max + 1):
-                active_cols = np.where(comp_mask[row, x_min : x_max + 1] == 1)[0]
-                if active_cols.size >= 2:
-                    c_start = x_min + int(active_cols[0])
-                    c_end = x_min + int(active_cols[-1])
-                    comp_mask[row, c_start : c_end + 1] = 1
-            mask = np.maximum(mask, comp_mask)
+        # Fill only interior holes (the text letters themselves) inside the closed external bubble contour,
+        # never bridging across external non-bubble contours.
+        comp_u8 = comp_pad.astype(np.uint8) * 255
+        contours, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cv2.drawContours(comp_u8, contours, -1, 255, thickness=cv2.FILLED)
+        mask = np.maximum(mask, (comp_u8 > 0).astype(np.uint8))
 
     return mask
 
 
 def binary_dilate_disk(mask: np.ndarray, radius: int = 3) -> np.ndarray:
-    """Pure-NumPy morphological dilation for SFX stroke masks (`radius=3`) and halos (`radius=4`)."""
+    """Fast OpenCV morphological dilation for SFX stroke masks (`radius=3`) and halos (`radius=4`)."""
     if radius <= 0:
         return (mask > 0).astype(np.uint8)
-    base = (mask > 0).astype(np.uint8)
-    h, w = base.shape
-    padded = np.pad(base, radius, mode="constant", constant_values=0)
-    out = np.zeros_like(base)
-    for dy in range(-radius, radius + 1):
-        for dx in range(-radius, radius + 1):
-            if dx * dx + dy * dy <= radius * radius:
-                out = np.maximum(out, padded[radius + dy : radius + dy + h, radius + dx : radius + dx + w])
-    return out
+    import cv2  # type: ignore
+
+    k = 2 * radius + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    return (cv2.dilate((mask > 0).astype(np.uint8), kernel) > 0).astype(np.uint8)
 
 
 def compute_sfx_halo_masks(
@@ -392,6 +386,9 @@ class MagiV3Analyzer:
 
         def _generate_with_bos_guard(*args: Any, **kwargs: Any) -> Any:
             kwargs.setdefault("bad_words_ids", [[0, 0]])
+            # Greedy decoding with 512 token cap cuts Magi v3 latency ~2.5x vs 3-beam search
+            kwargs["num_beams"] = 1
+            kwargs["max_new_tokens"] = min(int(kwargs.get("max_new_tokens", 512)), 512)
             out_ids = _orig_generate(*args, **kwargs)
             if bos_id is not None and isinstance(out_ids, torch.Tensor) and out_ids.ndim == 2:
                 missing = ~(out_ids == bos_id).any(dim=1)
@@ -434,13 +431,100 @@ class MagiV3Analyzer:
         y2 = max(y1 + 1, min(img_h, max(coords[1], coords[3])))
         return BoundingBox(int(x1), int(y1), int(x2), int(y2))
 
+    def _encode_character_crops_batched(self, pil_img: Image.Image, characters: List[BoundingBox]) -> List[np.ndarray]:
+        """Encode all character crops on a page in micro-batches onto Magi's 256-d embedding space."""
+        import torch
+
+        if not characters:
+            return []
+        crops = [
+            pil_img.crop((c_box.x1, c_box.y1, c_box.x2, c_box.y2)).resize((768, 768))
+            for c_box in characters
+        ]
+        vecs: List[np.ndarray] = []
+        batch_sz = 6
+        for start in range(0, len(crops), batch_sz):
+            sub_crops = crops[start : start + batch_sz]
+            pix = self.processor.image_processor(sub_crops, return_tensors="pt")["pixel_values"].to(
+                device=self.model.device, dtype=self.model.dtype
+            )
+            enc = self.model._encode_image(pix)  # [B, N_tok, 1024]
+            pooled = enc.mean(dim=1)  # [B, 1024]
+            projs = self.model.character_embedding_projection(pooled)[:, :256]
+            arr = projs.detach().float().cpu().numpy()
+            norms = np.linalg.norm(arr, axis=1, keepdims=True)
+            normed = np.where(norms > 1e-8, arr / np.maximum(norms, 1e-8), arr).astype(np.float32)
+            vecs.extend(normed[i] for i in range(normed.shape[0]))
+        return vecs
+
+    def _build_layout_from_det(
+        self,
+        pil_img: Image.Image,
+        det: Dict[str, Any],
+        run_ocr: bool,
+    ) -> PageLayoutGraph:
+        w, h = pil_img.size
+        raw_panels = [self._to_bbox(b, w, h) for b in det.get("panels", [])]
+        if not raw_panels:
+            raw_panels = [BoundingBox(0, 0, w, h)]
+        panels_r2l = sort_panels_r2l_reading_order(raw_panels)
+        characters = [self._to_bbox(b, w, h) for b in det.get("characters", [])]
+        text_blocks = [self._to_bbox(b, w, h) for b in det.get("texts", [])]
+
+        speaker_links: Dict[int, int] = {}
+        for pair in det.get("text_character_associations", []):
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                t_idx, c_idx = int(pair[0]), int(pair[1])
+                if t_idx not in speaker_links:
+                    speaker_links[t_idx] = c_idx
+
+        ocr_texts: List[str] = []
+        if run_ocr:
+            try:
+                ocr_res = self.model.predict_ocr([pil_img], self.processor)[0]
+                ocr_texts = list(ocr_res.get("ocr_texts", []))
+            except Exception:
+                ocr_texts = [""] * len(text_blocks)
+        else:
+            ocr_texts = [""] * len(text_blocks)
+
+        char_embeds = self._encode_character_crops_batched(pil_img, characters)
+        return PageLayoutGraph(
+            panels_r2l=panels_r2l,
+            characters=characters,
+            text_blocks=text_blocks,
+            speaker_links=speaker_links,
+            character_cluster_labels=[int(x) for x in det.get("character_cluster_labels", [])],
+            is_essential_text=[bool(x) for x in det.get("is_essential_text", [])],
+            ocr_texts=ocr_texts,
+            character_embeddings=char_embeds,
+        )
+
+    def analyze_pages_batch(
+        self, pages_rgb: List[np.ndarray], run_ocr: bool = False
+    ) -> List[PageLayoutGraph]:
+        """Run batched Magi v3 detections across up to 4-8 pages at once, with per-page safe fallback."""
+        import torch
+
+        if not pages_rgb:
+            return []
+        self.load()
+        pil_imgs = [Image.fromarray(np.asarray(p, dtype=np.uint8)).convert("RGB") for p in pages_rgb]
+        with torch.no_grad():
+            try:
+                det_list = self.model.predict_detections_and_associations(pil_imgs, self.processor)
+                if len(det_list) == len(pil_imgs):
+                    return [self._build_layout_from_det(img, det, run_ocr) for img, det in zip(pil_imgs, det_list)]
+            except (IndexError, RuntimeError):
+                pass
+        return [self.analyze_page(p, run_ocr=run_ocr) for p in pages_rgb]
+
     def analyze_page(self, page_rgb: np.ndarray, run_ocr: bool = True) -> PageLayoutGraph:
         """Run Magi v3 detections, optional OCR, speaker links, and 256-d character embeddings."""
         import torch
 
         self.load()
         pil_img = Image.fromarray(np.asarray(page_rgb, dtype=np.uint8)).convert("RGB")
-        w, h = pil_img.size
 
         with torch.no_grad():
             try:
@@ -454,57 +538,7 @@ class MagiV3Analyzer:
                     "text_character_associations": [],
                     "is_essential_text": [],
                 }
-
-            raw_panels = [self._to_bbox(b, w, h) for b in det.get("panels", [])]
-            if not raw_panels:
-                raw_panels = [BoundingBox(0, 0, w, h)]
-            panels_r2l = sort_panels_r2l_reading_order(raw_panels)
-            characters = [self._to_bbox(b, w, h) for b in det.get("characters", [])]
-            text_blocks = [self._to_bbox(b, w, h) for b in det.get("texts", [])]
-
-            speaker_links: Dict[int, int] = {}
-            for pair in det.get("text_character_associations", []):
-                if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                    t_idx, c_idx = int(pair[0]), int(pair[1])
-                    if t_idx not in speaker_links:
-                        speaker_links[t_idx] = c_idx
-
-            # Run OCR for text blocks only when requested
-            ocr_texts: List[str] = []
-            if run_ocr:
-                try:
-                    ocr_res = self.model.predict_ocr([pil_img], self.processor)[0]
-                    ocr_texts = list(ocr_res.get("ocr_texts", []))
-                except Exception:
-                    ocr_texts = [""] * len(text_blocks)
-            else:
-                ocr_texts = [""] * len(text_blocks)
-
-            # Derive 256-d normalized visual appearance embeddings per detected character crop
-            # using Magi's vision tower pooled features projected to 256-d when available
-            char_embeds: List[np.ndarray] = []
-            for c_box in characters:
-                crop = pil_img.crop((c_box.x1, c_box.y1, c_box.x2, c_box.y2)).resize((768, 768))
-                pix = self.processor.image_processor(crop, return_tensors="pt")["pixel_values"].to(
-                    device=self.model.device, dtype=self.model.dtype
-                )
-                enc = self.model._encode_image(pix)  # [1, N_tok, 1024]
-                pooled = enc.mean(dim=1)  # [1, 1024]
-                proj = self.model.character_embedding_projection(pooled)[0, :256]
-                vec = proj.detach().float().cpu().numpy()
-                norm = float(np.linalg.norm(vec))
-                char_embeds.append((vec / norm).astype(np.float32) if norm > 1e-8 else vec.astype(np.float32))
-
-        return PageLayoutGraph(
-            panels_r2l=panels_r2l,
-            characters=characters,
-            text_blocks=text_blocks,
-            speaker_links=speaker_links,
-            character_cluster_labels=[int(x) for x in det.get("character_cluster_labels", [])],
-            is_essential_text=[bool(x) for x in det.get("is_essential_text", [])],
-            ocr_texts=ocr_texts,
-            character_embeddings=char_embeds,
-        )
+            return self._build_layout_from_det(pil_img, det, run_ocr=run_ocr)
 
 
 class ComicTextDetectorWrapper:
@@ -532,25 +566,39 @@ class ComicTextDetectorWrapper:
         for idx, tb in enumerate(text_boxes):
             cx, cy = tb.center
             essential = is_essential_text[idx] if is_essential_text and idx < len(is_essential_text) else True
-            max_comp = min(max_page_bubble_px, max(4500, int(tb.area * 8)))
+            max_comp = min(max_page_bubble_px, max(4500, int(tb.area * (8 if essential else 2.5))))
             comp = flood_fill_speech_bubble_mask(
                 gray,
                 [(int(round(cx)), int(round(cy)))],
-                ink_contour_threshold=110,
+                ink_contour_threshold=115,
                 max_component_pixels=max_comp,
             )
-            if np.any(comp > 0):
+            comp_area = int(np.count_nonzero(comp))
+            is_valid_bubble = False
+            if comp_area > 0:
+                ys_c, xs_c = np.where(comp > 0)
+                bbox_area = max(1, (int(xs_c.max()) - int(xs_c.min()) + 1) * (int(ys_c.max()) - int(ys_c.min()) + 1))
+                fill_ratio = float(comp_area) / float(bbox_area)
+                mean_bright = float(np.mean(gray[comp > 0]))
+                # Reject sprawling non-bubble kimono sleeves/sky flooded by floating SFX
+                min_solidity = 0.44 if essential else 0.56
+                min_bright = 185.0 if essential else 215.0
+                if fill_ratio >= min_solidity and mean_bright >= min_bright:
+                    is_valid_bubble = True
+
+            if is_valid_bubble:
                 # Closed speech bubble or caption box: include 2px anti-aliased outline + interior
                 enclosed = binary_dilate_disk(comp, radius=2)
                 bubble_mask = np.maximum(bubble_mask, enclosed)
                 if essential:
                     bubble_mask[tb.y1 : tb.y2, tb.x1 : tb.x2] = 1
             else:
-                # Open floating SFX / overlay lettering: protect ink strokes cleanly without flooding open space
+                # Open floating SFX / overlay lettering: protect ONLY dark ink strokes cleanly
+                # without ever masking adjacent bright clothing/skin pixels white.
                 region = gray[tb.y1 : tb.y2, tb.x1 : tb.x2]
                 sfx_stroke_mask[tb.y1 : tb.y2, tb.x1 : tb.x2] = np.maximum(
                     sfx_stroke_mask[tb.y1 : tb.y2, tb.x1 : tb.x2],
-                    (region <= 90).astype(np.uint8),
+                    (region <= 85).astype(np.uint8),
                 )
 
         sfx_dilated, sfx_halo = compute_sfx_halo_masks(sfx_stroke_mask, dilation_px=3, halo_px=4)
@@ -589,32 +637,47 @@ class ToonOutSegmenter:
             return full_mask
 
         crop = page_rgb[y1:y2, x1:x2]
-        if crop.ndim == 2:
-            crop_bgr = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+        max_dim = max(bw, bh)
+        work_scale = min(1.0, 192.0 / float(max_dim))
+        sw = max(8, int(round(bw * work_scale)))
+        sh = max(8, int(round(bh * work_scale)))
+        small_crop = (
+            cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_AREA)
+            if work_scale < 1.0
+            else crop
+        )
+        if small_crop.ndim == 2:
+            crop_bgr = cv2.cvtColor(small_crop, cv2.COLOR_GRAY2BGR)
         else:
-            crop_bgr = cv2.cvtColor(crop[..., :3], cv2.COLOR_RGB2BGR)
+            crop_bgr = cv2.cvtColor(small_crop[..., :3], cv2.COLOR_RGB2BGR)
 
-        gc_mask = np.full((bh, bw), cv2.GC_PR_BGD, dtype=np.uint8)
-        pad_x, pad_y = max(2, bw // 14), max(2, bh // 16)
-        gc_mask[pad_y : bh - pad_y, pad_x : bw - pad_x] = cv2.GC_PR_FGD
-        core_x0, core_x1 = max(0, bw // 3), min(bw, (2 * bw) // 3)
-        core_y0, core_y1 = max(2, bh // 10), min(bh, (4 * bh) // 5)
+        gc_mask = np.full((sh, sw), cv2.GC_PR_BGD, dtype=np.uint8)
+        pad_x, pad_y = max(1, sw // 14), max(1, sh // 16)
+        gc_mask[pad_y : sh - pad_y, pad_x : sw - pad_x] = cv2.GC_PR_FGD
+        core_x0, core_x1 = max(0, sw // 3), min(sw, (2 * sw) // 3)
+        core_y0, core_y1 = max(1, sh // 10), min(sh, (4 * sh) // 5)
         gc_mask[core_y0:core_y1, core_x0:core_x1] = cv2.GC_FGD
 
         bgd_model = np.zeros((1, 65), dtype=np.float64)
         fgd_model = np.zeros((1, 65), dtype=np.float64)
         try:
-            cv2.grabCut(crop_bgr, gc_mask, None, bgd_model, fgd_model, 3, cv2.GC_INIT_WITH_MASK)
-            fg = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 1, 0).astype(np.uint8)
+            cv2.grabCut(crop_bgr, gc_mask, None, bgd_model, fgd_model, 2, cv2.GC_INIT_WITH_MASK)
+            fg_small = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 1, 0).astype(np.uint8)
         except Exception:
-            fg = np.zeros((bh, bw), dtype=np.uint8)
-            fg[pad_y // 2 : bh - pad_y // 2, pad_x // 2 : bw - pad_x // 2] = 1
+            fg_small = np.zeros((sh, sw), dtype=np.uint8)
+            fg_small[pad_y // 2 : sh - pad_y // 2, pad_x // 2 : sw - pad_x // 2] = 1
 
-        if int(np.sum(fg)) < int(0.10 * bw * bh):
+        if int(np.sum(fg_small)) < int(0.10 * sw * sh):
             # Fallback to central ellipse if GrabCut under-segments high-key line art
-            cy, cx = bh // 2, bw // 2
-            yy, xx = np.ogrid[:bh, :bw]
-            fg = (((yy - cy) / max(1.0, bh * 0.44)) ** 2 + ((xx - cx) / max(1.0, bw * 0.40)) ** 2 <= 1.0).astype(np.uint8)
+            cy, cx = sh // 2, sw // 2
+            yy, xx = np.ogrid[:sh, :sw]
+            fg_small = (((yy - cy) / max(1.0, sh * 0.44)) ** 2 + ((xx - cx) / max(1.0, sw * 0.40)) ** 2 <= 1.0).astype(np.uint8)
+
+        fg = (
+            cv2.resize(fg_small, (bw, bh), interpolation=cv2.INTER_NEAREST)
+            if (sw, sh) != (bw, bh)
+            else fg_small
+        )
 
         full_mask[y1:y2, x1:x2] = fg
         if bubble_mask is not None:
