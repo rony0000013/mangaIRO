@@ -4,7 +4,7 @@
 > **Primary Specification Reference:** [`07_MangaIRO_Studio_Specification.md`](./07_MangaIRO_Studio_Specification.md)  
 > **Hardware Constraint:** Local execution on **8GB VRAM consumer GPU** (NVIDIA GeForce RTX 4060 Laptop GPU, 8,188 MiB, driver 621.14, CUDA 13.5; 32GB system RAM; measured free VRAM ~4.5GB at desktop idle 2026-11-13) with scale-up path to 24GB+ workstations.  
 > **Package & Environment Manager:** `uv` (`pyproject.toml`)  
-> **Backbone:** Single model for all panels — **FLUX.3 Image Klein** (BFL, Oct 2026, 5.6B, FLUX Kommunity License) in INT8 (5.83GB) or GGUF Q4_K (3.65GB, already in `D:\models\diffusion`). MangaNinja / DACoN / MangaDiT / SDXL / FLUX.1 / FLUX.2 klein removed (see spec §1).
+> **Backbone:** Single model for all panels — **FLUX.3 Image Klein** (BFL, Oct 2026, 5.6B, FLUX Kommunity License) in INT8 (5.56 GiB) or GGUF Q4_K (3.48 GiB, stored in `D:\models\mangairo\flux3-klein`). MangaNinja / DACoN / MangaDiT / SDXL / FLUX.1 / FLUX.2 klein removed (see spec §1).
 
 ---
 
@@ -185,3 +185,46 @@ where $\text{Sharpness}_{\text{Laplacian}}(c_k) = \text{Var}(\nabla^2 I_{\text{g
 | **Stage 6: Lossless PDF Assembly**<br>`src/mangairo_studio/stage6_pdf.py` | • **100% Complete:** Lossless PNG stream wrapping via `img2pdf` at fixed 300/600 DPI<br>• `pikepdf` injection of `/ViewerPreferences {\"/Direction\": \"/R2L\"}` and `/PageLayout \"/TwoPageRight\"`<br>• Hierarchical `/Outlines` bookmark tree injection & reader verification | • Optional `WeasyPrint` HTML-to-PDF front-matter "Character Palette & Cast Index" generator |
 
 > **Removed models (do not wire):** MangaNinja, DACoN, MangaDiT (A100-80GB required), SDXL + ControlNet-Union, FLUX.1-dev, FLUX.2 klein, IP-Adapter-FaceID, StoryDiffusion/LVCD (UNet-only, DiT-incompatible), SkyTNT/anime-segmentation, MangaRestoration, DINOv2, InsightFace buffalo_l. See spec §1 for removal table.
+
+---
+
+## 5. Plan Evaluation & 2026 Stack Upgrade Audit (2026-11-14)
+
+### 5.1 Verified Hugging Face Model IDs & Local Checkpoint Audit
+
+All primary model repositories referenced by the architecture were verified against live Hugging Face / PyPI records and local `D:\models\mangairo` weights:
+
+| Component | Verified Upstream ID / Source | Local Checkpoint on `D:\models\mangairo` | Status in Codebase |
+| :--- | :--- | :--- | :--- |
+| **Colorization Backbone** | `black-forest-labs/flux-3-image-klein` (5.6B, Oct 2026) & `flux-3-image-klein-comfy` | `flux3-image-klein-int8-convrot.safetensors` (`5557.89 MiB`) & `FLUX-3-Image-Klein-AD-Q4_K.gguf` (`3482.66 MiB`) | **INT8 live-wired** via ComfyUI (`stage4_colorize.py`); GGUF Q4_K not yet wired. Note: `diffusers>=0.42` uses `ModularPipeline` (`Flux3Transformer2DModel`, `AutoencoderKLFlux2`), **not** `Flux2KleinPipeline`. Official distilled schedule is **16 steps** (CFG 1.0); CLI `--steps 6` is an accelerated fast mode. |
+| **Text Encoder & VAE** | `Qwen3-VL-4B-Instruct` & `flux2-vae.safetensors` | `qwen3vl_4b_int8_convrot.safetensors` (`4633.48 MiB`), `Qwen3-VL-4B-Instruct-AD-Q4_K.gguf` (`2373.53 MiB`), `flux2-vae.safetensors` (`320.64 MiB`) | **INT8 live-wired** via `comfy.sd.CLIPType.FLUX3` + `comfy.sd.VAE`. |
+| **Layout & Speaker Graph** | `ragavsachdeva/magiv3` (~0.8B Florence-2 VLM, ICCV 2025) | `magiv3\model.safetensors` (`1588.31 MiB`, FP16 — not Q4 GGUF) | **Live-wired** with `transformers 5.x` compatibility shims in `MagiV3Analyzer`. |
+| **Text / Bubble Detector** | `mayocream/comic-text-detector` (YOLOv5+UNet+DBNet) | `unet.safetensors` (`46.71 MiB`), `dbnet.safetensors` (`15.91 MiB`), `yolo-v5.safetensors` (`13.47 MiB`) | **Partial fallback:** `ComicTextDetectorWrapper` verifies `unet.safetensors` exists, but delegates detection to Magi `text_blocks` + OpenCV `flood_fill_speech_bubble_mask` instead of running UNet/DBNet inference. |
+| **Character Segmentation** | `joelseytre/toonout` (BiRefNet anime fine-tune) | `toonout\birefnet_finetuned_toonout.pth` (`844.05 MiB` PyTorch `.pth`, not ONNX FP16) | **Partial fallback:** `ToonOutSegmenter` verifies `.pth` exists, but runs downscaled OpenCV `GrabCut` instead of BiRefNet inference. |
+| **Body / Scene Re-ID** | `facebook/dinov3-vits16-pretrain-lvd1689m` (ViT-S/16 distilled) | `dinov3-vits16-onnx\onnx\model.onnx` + `model.onnx_data` (`82.48 MiB`) | **Live-wired** via `onnxruntime` CPU provider (`DINOv3Extractor`). |
+| **Face Re-ID** | `insightface==2.1` (`cheetah_s` / `buffalo_s`: SCRFD-500MF + MobileFaceNet) | `insightface\buffalo_s\{det_500m,w600k_mbf}.onnx` | **Live-wired** via `onnxruntime` CPU provider (`InsightFaceExtractor`). |
+| **Descreening** | `msxie92/ScreenStyle` (`ScreenVAE`, SIGGRAPH Asia 2020) | Not downloaded locally | **CPU 2D FFT notch + bilateral filter** active in `stage1_ingest.py`. |
+| **2025–2026 Alternatives** | `Qwen/Qwen-Image-Edit-2511` (+ Manga Coloring LoRAs), `ali-vilab/MangaNinjia`, `kzmngt/DACoN`, `CyberAgentAILab/MangaDiT` | — | Audited: `MangaDiT` requires A100-80GB; `MangaNinja`/`DACoN` remain useful specialized alternatives, while `Qwen-Image-Edit-2511` is a strong future ComfyUI LoRA option alongside `FLUX.3 Image Klein`. |
+
+### 5.2 8GB RTX 4060 Telemetry Assessment & Quality Bugs Found
+
+Inspection of real 24-page execution telemetry in `output/vagabond_vol1_p24_v3/metrics_report.json` (RTX 4060 Laptop, `8,188 MiB` VRAM, `31.29 GiB` system RAM) revealed four actionable engineering gaps:
+
+1. **Pass 2 Multi-Reference Regression (Fixed in Audit):** `cli.py` populated `char_anchor_crops` in Pass 1 and declared `scene_anchor_crops`, but Pass 2 called `_run_colorize_pass` with `reference_lists=[[] for _ in pass_indices]`. Consequently, `cross_page_character_delta_e2000` measured **8.11–25.52** (above the `< 4.5` target). Fixed via `select_panel_reference_images()` and `build_panel_prompt()` in `cli.py`, binding up to 2 character anchor crops + 1 scene anchor crop (`Image 2..N`) into Pass 2 `ReferenceLatent` calls.
+2. **Peak Device VRAM & System RAM Pressure:** In `vagabond_vol1_p24_v3`, device VRAM reached **7,897 MB / 8,188 MB (96.4%)** in `stage2_3_perception_and_reid` (PyTorch peak allocated `3,455 MB`, with desktop + CUDA context overhead) and **7,357 MB** in `stage4_colorization` (PyTorch peak allocated `5,914 MB`). System RAM peaked at **30.98 / 31.29 GB (99.0%)** with process RSS hitting **10,068 MB** during Stage 4 due to `qwen3vl_4b_int8_convrot.safetensors` (`4.63 GiB`) + 48-panel chunk buffers. Reducing `chunk_size` (e.g., `16–24`) or wiring the GGUF Q4_K build (`3.48 + 2.37 GiB`) will materially lower RAM/VRAM spikes.
+3. **Edge-SSIM & `pikepdf` Deprecation (Fixed in Audit):** `vagabond_vol1_p24_v3` achieved strict **`mean_bubble_chroma_cab = 0.0`** across all 24 pages, while `mean_edge_ssim` was `0.757` (lowered on dense screentone pages where FFT descreening alters mid-tone gradients). Also fixed `pikepdf` `Page.images` deprecation warning in `stage1_ingest.py` (`page.get_images()`).
+4. **Declarative vs. Live Stages:** `ToonOutSegmenter` (GrabCut) and `ComicTextDetectorWrapper` (Magi boxes + OpenCV flood-fill) are functional approximations; `CharacterMemoryBank` persists JSON rather than live `qdrant-client` HNSW.
+
+### 5.3 Dependency Upgrades (`pyproject.toml` & `uv.lock`)
+
+* Raised `requires-python = ">=3.12"` (required by `numpy>=2.5.0`).
+* Promoted runtime-imported libraries (`psutil>=7.2.0`, `opencv-python>=5.0.0`, `scikit-image>=0.26.0`, `onnxruntime>=1.31.0`, `safetensors>=0.7.0`, `pypdfium2>=5.15.0`) into `[project.dependencies]` so `uv sync` installs a complete non-GPU environment.
+* Upgraded `[project.dependencies]` and `[project.optional-dependencies] gpu` bounds to late-2026 verified releases (`numpy 2.5.4`, `pillow 13.0.0`, `img2pdf 0.6.3`, `pikepdf 10.18.1`, `pydantic 2.14.3`, `pytest 9.2.0`, `torch 2.15.0`, `diffusers 0.43.0`, `torchao 0.18.0`, `transformers 5.23.0`, `qdrant-client 1.20.0`, `insightface 2.1`, `nvidia-ml-py 13.615.71`).
+
+### 5.4 Updated `TODO(agent)` Priorities
+
+1. **Wire `ToonOutSegmenter` to `birefnet_finetuned_toonout.pth` (or FP16 ONNX export)** to replace OpenCV GrabCut and tighten character boundary masks.
+2. **Wire `ComicTextDetectorWrapper` to `unet.safetensors` + `dbnet.safetensors`** for closed-contour balloon segmentation independent of Magi's text-box heuristics.
+3. **Wire GGUF Q4_K / `diffusers.ModularPipeline` path in `stage4_colorize.py`** (`FLUX-3-Image-Klein-AD-Q4_K.gguf` + `Qwen3-VL-4B-Instruct-AD-Q4_K.gguf`) and lower Stage 4 `chunk_size` to `16–24` to eliminate the 99% system RAM spike.
+4. **Re-benchmark `Vagabond Vol 1` (`--steps 16` vs `--steps 6`)** after the Pass 2 multi-reference fix to verify $\Delta E_{2000} < 4.5$.
+5. **Connect `CharacterMemoryBank` to `qdrant-client>=1.20.0`** local disk HNSW (`path=...`, `m=16, ef_construct=200`) for multi-volume character persistence.

@@ -154,7 +154,7 @@ class CharacterMemoryBank:
     """Volume-wide character Re-ID registry compatible with Qdrant (`manga_volume_characters`).
 
     TODO(agent): Connect `qdrant_client.QdrantClient(path=...)` HNSW collection (`m=16, ef_construct=200`)
-    and `DINOv2` + `InsightFace` extractors when running with `--extra gpu`.
+    for persistent multi-volume retrieval; `DINOv3Extractor` and `InsightFaceExtractor` are wired below.
     """
 
     def __init__(

@@ -575,34 +575,58 @@ class ComicTextDetectorWrapper:
             )
             comp_area = int(np.count_nonzero(comp))
             is_valid_bubble = False
-            if comp_area > 0:
+            if max(48, int(0.35 * max(tb.area, 1))) <= comp_area < int(0.90 * max_comp):
                 ys_c, xs_c = np.where(comp > 0)
-                bbox_area = max(1, (int(xs_c.max()) - int(xs_c.min()) + 1) * (int(ys_c.max()) - int(ys_c.min()) + 1))
-                fill_ratio = float(comp_area) / float(bbox_area)
-                mean_bright = float(np.mean(gray[comp > 0]))
-                # Reject sprawling non-bubble kimono sleeves/sky flooded by floating SFX
-                min_solidity = 0.44 if essential else 0.56
-                min_bright = 185.0 if essential else 215.0
-                if fill_ratio >= min_solidity and mean_bright >= min_bright:
-                    is_valid_bubble = True
+                bbox_w = int(xs_c.max()) - int(xs_c.min()) + 1
+                bbox_h = int(ys_c.max()) - int(ys_c.min()) + 1
+                if bbox_w <= max(140, int(3.5 * max(tb.width, 1))) and bbox_h <= max(
+                    140, int(3.5 * max(tb.height, 1))
+                ):
+                    bbox_area = max(1, bbox_w * bbox_h)
+                    fill_ratio = float(comp_area) / float(bbox_area)
+                    mean_bright = float(np.mean(gray[comp > 0]))
+                    # Reject sprawling non-bubble kimono sleeves/sky or tight white SFX halos
+                    min_solidity = 0.46 if essential else 0.56
+                    min_bright = 200.0 if essential else 215.0
+                    if fill_ratio >= min_solidity and mean_bright >= min_bright:
+                        is_valid_bubble = True
 
             if is_valid_bubble:
-                # Closed speech bubble or caption box: include 2px anti-aliased outline + interior
-                enclosed = binary_dilate_disk(comp, radius=2)
+                # Closed speech bubble or caption box: follow flood-filled interior + 3px anti-aliased edge
+                # without ever stamping a rigid bounding rectangle onto surrounding artwork.
+                enclosed = binary_dilate_disk(comp, radius=3)
                 bubble_mask = np.maximum(bubble_mask, enclosed)
-                if essential:
-                    bubble_mask[tb.y1 : tb.y2, tb.x1 : tb.x2] = 1
             else:
-                # Open floating SFX / overlay lettering: protect ONLY dark ink strokes cleanly
-                # without ever masking adjacent bright clothing/skin pixels white.
                 region = gray[tb.y1 : tb.y2, tb.x1 : tb.x2]
-                sfx_stroke_mask[tb.y1 : tb.y2, tb.x1 : tb.x2] = np.maximum(
-                    sfx_stroke_mask[tb.y1 : tb.y2, tb.x1 : tb.x2],
-                    (region <= 85).astype(np.uint8),
-                )
+                if region.size == 0:
+                    continue
+                if essential and float(np.mean(region >= 220)) >= 0.55:
+                    # Boundaryless white speech dialogue: preserve crisp white padding ONLY within 6px of glyphs
+                    # so adjacent open white hair strands can still be colorized cleanly.
+                    text_glyphs = (region <= 95).astype(np.uint8)
+                    glyph_halo = binary_dilate_disk(text_glyphs, radius=6) > 0
+                    white_dialogue = (((region >= 200) & glyph_halo) | (region <= 85)).astype(np.uint8)
+                    bubble_mask[tb.y1 : tb.y2, tb.x1 : tb.x2] = np.maximum(
+                        bubble_mask[tb.y1 : tb.y2, tb.x1 : tb.x2],
+                        white_dialogue,
+                    )
+                    continue
+                med_val = float(np.median(region))
+                if med_val >= 120.0:
+                    # Dark lettering on bright/midtone surface: capture thin dark ink strokes only
+                    strokes = (region <= 75).astype(np.uint8)
+                else:
+                    # White/outlined SFX over dark screentone: preserve bright white lettering strokes only,
+                    # avoiding masking the surrounding dark background rectangle.
+                    strokes = (region >= 185).astype(np.uint8)
+                if float(np.mean(strokes)) <= 0.45:
+                    sfx_stroke_mask[tb.y1 : tb.y2, tb.x1 : tb.x2] = np.maximum(
+                        sfx_stroke_mask[tb.y1 : tb.y2, tb.x1 : tb.x2],
+                        strokes,
+                    )
 
-        sfx_dilated, sfx_halo = compute_sfx_halo_masks(sfx_stroke_mask, dilation_px=3, halo_px=4)
-        combined_preserve = np.maximum(bubble_mask, sfx_dilated)
+        sfx_dilated, sfx_halo = compute_sfx_halo_masks(sfx_stroke_mask, dilation_px=1, halo_px=3)
+        combined_preserve = np.maximum(bubble_mask, sfx_stroke_mask)
         return combined_preserve, sfx_dilated, sfx_halo
 
 

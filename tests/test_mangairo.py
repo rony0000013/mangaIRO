@@ -6,7 +6,12 @@ from pathlib import Path
 
 import numpy as np
 
-from mangairo_studio.cli import generate_synthetic_manga_spread_pair, run_demo_pipeline
+from mangairo_studio.cli import (
+    build_panel_prompt,
+    generate_synthetic_manga_spread_pair,
+    run_demo_pipeline,
+    select_panel_reference_images,
+)
 from mangairo_studio.model_registry import resolve_model_paths, verify_models_available
 from mangairo_studio.stage1_ingest import (
     compute_page_aspect_ratio,
@@ -56,6 +61,7 @@ from mangairo_studio.stage6_pdf import (
     assemble_lossless_r2l_manga_pdf,
     export_cbz_archive,
     generate_character_cast_sheet,
+    generate_character_cast_sheets,
     verify_manga_pdf_metadata,
 )
 
@@ -334,3 +340,111 @@ def test_stage3_onnx_extractors_if_models_present() -> None:
     if f_emb is not None:
         assert f_emb.shape == (512,)
         assert np.isclose(np.linalg.norm(f_emb), 1.0, atol=1e-4)
+
+
+def test_pass2_reference_selection_and_prompt_binding() -> None:
+    char_crops = {
+        "char_001": np.full((32, 32, 3), [200, 50, 50], dtype=np.uint8),
+        "char_002": np.full((32, 32, 3), [50, 50, 200], dtype=np.uint8),
+        "char_003": np.full((32, 32, 3), [50, 200, 50], dtype=np.uint8),
+    }
+    scene_crops = {0: np.full((48, 48, 3), [120, 130, 140], dtype=np.uint8)}
+    refs, ref_cids, has_scene = select_panel_reference_images(
+        char_ids=["char_001", "char_002", "char_001", "char_003"],
+        char_anchor_crops=char_crops,
+        scene_id=0,
+        scene_anchor_crops=scene_crops,
+        is_scene_anchor=False,
+        max_refs=3,
+    )
+    assert len(refs) == 3
+    assert ref_cids == ["char_001", "char_002"]
+    assert has_scene is True
+
+    prompt = build_panel_prompt(
+        char_ids=["char_001", "char_002"],
+        has_bubbles=True,
+        descriptions={"char_001": "black hair, dark kimono", "char_002": "brown hair, olive robe"},
+        ref_char_ids=ref_cids,
+        has_scene_ref=has_scene,
+    )
+    assert "Image 2" in prompt and "char_001" in prompt
+    assert "Image 3" in prompt and "char_002" in prompt
+    assert "Image 4" in prompt
+
+
+def test_extract_pdf_pages_without_deprecation_warnings(tmp_path: Path) -> None:
+    import warnings
+
+    page_r, page_l, _ = generate_synthetic_manga_spread_pair(height=180, width=120)
+    rgb_r = np.stack([page_r] * 3, axis=-1)
+    rgb_l = np.stack([page_l] * 3, axis=-1)
+    pdf_path = tmp_path / "clean_r2l.pdf"
+    assemble_lossless_r2l_manga_pdf([rgb_r, rgb_l], pdf_path, dpi=300)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        pages = extract_pdf_pages(pdf_path)
+
+    assert len(pages) == 2
+    pikepdf_deprecations = [
+        w for w in caught if issubclass(w.category, DeprecationWarning) and "Page.images" in str(w.message)
+    ]
+    assert pikepdf_deprecations == []
+
+
+def test_cast_sheet_pagination_and_dark_sfx_preservation(tmp_path: Path) -> None:
+    from mangairo_studio.stage2_masks import ComicTextDetectorWrapper
+
+    bank = CharacterMemoryBank()
+    rng = np.random.default_rng(99)
+    for idx in range(24):
+        vm = rng.normal(size=256).astype(np.float32)
+        vd = rng.normal(size=768).astype(np.float32)
+        vf = rng.normal(size=512).astype(np.float32)
+        bank.match_or_register(vm, vd, vf, has_face=True, page_number=idx + 1)
+
+    sheets = generate_character_cast_sheets(bank, width=1200, height=1680)
+    assert len(sheets) >= 2
+    assert sheets[0].shape == (1680, 1200, 3)
+
+    # Dark night sky with white floating SFX lettering should protect only white strokes, not dark sky
+    dark_page = np.full((128, 128), 18, dtype=np.uint8)
+    dark_page[40:56, 40:88] = 242
+    sfx_box = BoundingBox(30, 30, 98, 66)
+    ctd = ComicTextDetectorWrapper()
+    preserve, sfx_dilated, _ = ctd.build_bubble_and_sfx_masks(dark_page, [sfx_box], [False])
+    # Corner of dark sky inside box must remain unmasked (0) so Telea/Stage5 don't smear a grey rectangle
+    assert int(sfx_dilated[31, 31]) == 0
+    assert int(preserve[48, 64]) == 1
+
+
+def test_custom_style_prompt_studio_ui_and_open_hair_leak_guard() -> None:
+    from mangairo_studio.stage2_masks import ComicTextDetectorWrapper
+    from mangairo_studio.studio_ui import STYLE_PRESETS, render_studio_html
+
+    custom = "Studio Ghibli painterly Edo watercolor aesthetic with warm golden sunlight"
+    prompt = build_panel_prompt(
+        char_ids=["char_001"],
+        has_bubbles=True,
+        descriptions={"char_001": "jet-black hair, warm skin, indigo kimono"},
+        style_prompt=custom,
+    )
+    assert custom in prompt
+    assert "never leave white hair" in prompt
+
+    html = render_studio_html(default_style=custom)
+    assert 'id="stylePrompt"' in html
+    assert custom in html
+    assert len(STYLE_PRESETS) >= 3
+
+    # Open white paper / hair strands around boundaryless essential dialogue must NOT be masked beyond 6px glyph halo
+    open_page = np.full((256, 256), 250, dtype=np.uint8)
+    # Dark text glyphs centered inside tb (100..150, 100..140)
+    open_page[115:125, 115:135] = 20
+    tb = BoundingBox(100, 100, 150, 140)
+    ctd = ComicTextDetectorWrapper()
+    preserve, _, _ = ctd.build_bubble_and_sfx_masks(open_page, [tb], [True])
+    # Adjacent white halo touching glyph stays protected (1), while open distant white hair (e.g. y=20, x=120) stays unmasked (0)
+    assert int(preserve[114, 120]) == 1
+    assert int(preserve[20, 120]) == 0

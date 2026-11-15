@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
+import subprocess
+import sys
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
@@ -43,6 +48,47 @@ class PanelJob:
     reference_images: List[np.ndarray] = field(default_factory=list)
 
 
+def evict_comfy_models() -> None:
+    """Aggressively unload ComfyUI models, clear strong LoadedModel refs, and release pinned host buffers.
+
+    ComfyUI's `unload_all_models()` offloads weights to CPU RAM while `current_loaded_models` retains
+    strong `LoadedModel` wrappers and `comfy_aimdo` dynamic pin buffers. Explicitly unloading and
+    clearing those wrappers plus freeing pin registrations prevents CPU virtual commit OOM on Windows
+    across multi-stage 8GB pipelines.
+    """
+    try:
+        import comfy.model_management as mm  # type: ignore
+
+        mm.unload_all_models()
+        for loaded_model in list(getattr(mm, "current_loaded_models", [])):
+            try:
+                loaded_model.model_unload()
+            except Exception:
+                pass
+        if hasattr(mm, "current_loaded_models"):
+            mm.current_loaded_models.clear()
+        if hasattr(mm, "free_pins"):
+            mm.free_pins(10**15, evict_active=True, loaded=True)
+        if hasattr(mm, "free_registrations"):
+            mm.free_registrations(10**15)
+        if hasattr(mm, "reset_cast_buffers"):
+            mm.reset_cast_buffers()
+        mm.cleanup_models()
+        mm.soft_empty_cache()
+    except Exception:
+        pass
+    gc.collect()
+    gc.collect()
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 @dataclass
 class TwoPhaseVRAMManager:
     """Enforces sequential Phase I (<3.5 GB) -> empty_cache() -> Phase II (<=6.8 GB) on 8GB RTX 4060."""
@@ -56,31 +102,17 @@ class TwoPhaseVRAMManager:
             self.teardown_active_phase()
         self.active_phase = "phase1_perception"
         self.loaded_models = [
-            "magi-v3-q4",
+            "magi-v3-fp16",
             "comic-text-detector",
-            "birefnet-toonout-fp16",
+            "birefnet-toonout",
             "dinov3-vits16-onnx",
-            "insightface-cheetah_s",
+            "insightface-buffalo_s",
         ]
 
     def teardown_active_phase(self) -> None:
         self.loaded_models.clear()
         self.active_phase = "idle"
-        gc.collect()
-        try:
-            import comfy.model_management as mm  # type: ignore
-
-            mm.cleanup_models()
-            mm.soft_empty_cache()
-        except Exception:
-            pass
-        try:
-            import torch  # type: ignore
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except ImportError:
-            pass
+        evict_comfy_models()
 
     def start_phase2_colorization(self) -> None:
         if self.active_phase != "idle":
@@ -224,12 +256,16 @@ def _snap_to_multiple_of_16(w: int, h: int, max_side: int = 896) -> Tuple[int, i
 
 
 class Flux3KleinColorizer:
-    """Sequential 8GB-VRAM ComfyUI executor for FLUX.3 Image Klein + Qwen3-VL-4B + FLUX.2 VAE."""
+    """Sequential 8GB-VRAM ComfyUI executor for FLUX.3 Image Klein + Qwen3-VL-4B + FLUX.2 VAE.
+
+    Note: Official `black-forest-labs/flux-3-image-klein` (distilled) targets 12-16 steps (CFG 1.0);
+    `steps=8` is the balanced vivid default for 8GB chapter throughput without white under-colored patches.
+    """
 
     def __init__(
         self,
         model_dir: Path | str | None = None,
-        steps: int = 6,
+        steps: int = 8,
         cfg: float = 1.0,
         seed: int = 42,
         enable_model_cpu_offload: bool = True,
@@ -276,13 +312,36 @@ class Flux3KleinColorizer:
                 encoded_pairs.append((pos, base_neg))
 
         del clip
-        mm.unload_all_models()
-        mm.cleanup_models()
-        mm.soft_empty_cache()
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        evict_comfy_models()
         return encoded_pairs
+
+    def _encode_prompts_isolated(self, prompts: List[str]) -> List[Tuple[Any, Any]]:
+        """Run Stage 4A in a fresh worker process so Qwen3-VL-4B Windows commit drops to 0 after exit."""
+        import torch  # type: ignore
+
+        unique_prompts = list(dict.fromkeys(prompts))
+        prompt_to_idx = {p: i for i, p in enumerate(unique_prompts)}
+        with tempfile.TemporaryDirectory(prefix="mangairo_s4a_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            in_json = tmp_path / "prompts.json"
+            out_pt = tmp_path / "conds.pt"
+            in_json.write_text(json.dumps(unique_prompts), encoding="utf-8")
+            cmd = [
+                sys.executable,
+                "-m",
+                "mangairo_studio.stage4_colorize",
+                "--encode-json",
+                str(in_json),
+                "--out-pt",
+                str(out_pt),
+                "--model-dir",
+                str(self.paths.models_root),
+            ]
+            subprocess.run(cmd, check=True)
+            payload = torch.load(out_pt, weights_only=False)
+        unique_pos = payload["unique_pos"]
+        base_neg = payload["base_neg"]
+        return [(unique_pos[prompt_to_idx[p]], base_neg) for p in prompts]
 
     def colorize_batch(
         self,
@@ -307,12 +366,25 @@ class Flux3KleinColorizer:
             raise ValueError("line_art_images and prompts must have equal length.")
 
         # Stage 4A: Encode all prompts once with Qwen3-VL-4B INT8 and offload immediately
-        prompt_conds = self._encode_prompts_stage4a(prompts)
+        t_enc = time.perf_counter()
+        print(f"[Stage 4A] Encoding {len(prompts)} prompts with Qwen3-VL-4B...", flush=True)
+        if type(self)._encode_prompts_stage4a is Flux3KleinColorizer._encode_prompts_stage4a:
+            prompt_conds = self._encode_prompts_isolated(prompts)
+        else:
+            prompt_conds = self._encode_prompts_stage4a(prompts)
+        print(
+            f"[Stage 4A] Prompt encoding finished in {time.perf_counter() - t_enc:.1f}s.",
+            flush=True,
+        )
 
         eff_chunk = max(1, int(chunk_size))
+        total_items = len(line_art_images)
+        total_chunks = (total_items + eff_chunk - 1) // eff_chunk
         all_outputs: List[np.ndarray] = []
-        for start in range(0, len(line_art_images), eff_chunk):
-            end = min(len(line_art_images), start + eff_chunk)
+        t_chunks = time.perf_counter()
+        for chunk_idx, start in enumerate(range(0, total_items, eff_chunk), start=1):
+            t_c = time.perf_counter()
+            end = min(total_items, start + eff_chunk)
             sub_refs = reference_lists[start:end] if reference_lists else None
             sub_seeds = seeds[start:end] if seeds else None
             sub_sides = max_sides[start:end] if max_sides else None
@@ -332,6 +404,14 @@ class Flux3KleinColorizer:
                 all_outputs.extend(chunk_outs)
             del chunk_outs
             gc.collect()
+            elapsed = time.perf_counter() - t_chunks
+            rate = end / max(elapsed, 1e-6)
+            eta = (total_items - end) / max(rate, 1e-6)
+            print(
+                f"[Stage 4C] Chunk {chunk_idx}/{total_chunks} ({end}/{total_items} panels) "
+                f"in {time.perf_counter() - t_c:.1f}s | elapsed {elapsed:.0f}s | ETA {eta:.0f}s",
+                flush=True,
+            )
         return all_outputs
 
     def _colorize_encoded_chunk(
@@ -392,12 +472,7 @@ class Flux3KleinColorizer:
                 prepared_items.append((orig_w, orig_h, tw, th, pos_cur, neg_cur))
 
         del vae
-        mm.unload_all_models()
-        mm.cleanup_models()
-        mm.soft_empty_cache()
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        evict_comfy_models()
 
         # Stage 4C: Load FLUX.3 Klein INT8 DiT, run sampling, then offload DiT before VAE decode
         unet = comfy.sd.load_diffusion_model(str(self.paths.flux3_klein_int8_path))
@@ -428,12 +503,7 @@ class Flux3KleinColorizer:
                     del pos_cur, neg_cur, guider, empty_latent, sigmas, noise_obj, out_denoised
         finally:
             del prepared_items, unet
-            mm.unload_all_models()
-            mm.cleanup_models()
-            mm.soft_empty_cache()
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            evict_comfy_models()
 
         # Decode sampled latents with FLUX.2 VAE
         vae = self._load_flux2_vae()
@@ -450,19 +520,14 @@ class Flux3KleinColorizer:
                     outputs.append(np.asarray(pil_out, dtype=np.uint8))
         finally:
             del vae
-            mm.unload_all_models()
-            mm.cleanup_models()
-            mm.soft_empty_cache()
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            evict_comfy_models()
 
         return outputs
 
 
 def build_8gb_colorizer_pipeline(
     model_dir: Path | str | None = None,
-    steps: int = 6,
+    steps: int = 8,
     cfg: float = 1.0,
 ) -> Flux3KleinColorizer:
     """Initialize 8GB VRAM-safe FLUX.3 Image Klein INT8 + Qwen3-VL-4B + FLUX.2 VAE colorizer."""
@@ -473,3 +538,25 @@ def build_8gb_colorizer_pipeline(
         enable_model_cpu_offload=True,
         enable_vae_tiling=True,
     )
+
+
+def _worker_main() -> None:
+    import argparse
+    import torch  # type: ignore
+
+    parser = argparse.ArgumentParser(description="Isolated Stage 4A prompt encoder worker.")
+    parser.add_argument("--encode-json", type=Path, required=True)
+    parser.add_argument("--out-pt", type=Path, required=True)
+    parser.add_argument("--model-dir", type=Path, default=None)
+    args = parser.parse_args()
+
+    unique_prompts: List[str] = json.loads(args.encode_json.read_text(encoding="utf-8"))
+    colorizer = Flux3KleinColorizer(model_dir=args.model_dir)
+    pairs = colorizer._encode_prompts_stage4a(unique_prompts)
+    unique_pos = [pos for pos, _ in pairs]
+    base_neg = pairs[0][1] if pairs else None
+    torch.save({"unique_pos": unique_pos, "base_neg": base_neg}, args.out_pt)
+
+
+if __name__ == "__main__":
+    _worker_main()

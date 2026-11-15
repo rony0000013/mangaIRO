@@ -55,11 +55,18 @@ def fuse_luminance_line_art(
     lab[..., 1] = cv2.bilateralFilter(lab[..., 1], d=5, sigmaColor=20.0, sigmaSpace=4.0)
     lab[..., 2] = cv2.bilateralFilter(lab[..., 2], d=5, sigmaColor=20.0, sigmaSpace=4.0)
 
+    orig_l = np.maximum(lab[..., 0], 1.0)
     line_norm = np.clip(line_gray / 255.0, 0.0, 1.0)
     hi_l = lab[..., 0] * (line_norm ** float(gamma))
     # Prevent shadow x shadow double-darkening in mid-gray hatching while keeping pure black ink solid
     mid_l = np.clip(0.55 * (lab[..., 0] * (line_norm ** 0.50)) + 0.45 * (line_norm * 100.0), 0.0, 100.0)
-    lab[..., 0] = np.where(line_gray <= 45.0, hi_l, np.where(line_norm >= 0.82, hi_l, mid_l))
+    new_l = np.where(line_gray <= 45.0, hi_l, np.where(line_norm >= 0.82, hi_l, mid_l))
+    lab[..., 0] = new_l
+
+    # Attenuate chroma proportionally when hatching darkens luminance to avoid sRGB orange/neon clipping
+    chroma_scale = np.clip(new_l / np.maximum(orig_l, 15.0), 0.48, 1.0)
+    lab[..., 1] *= chroma_scale
+    lab[..., 2] *= chroma_scale
 
     # Strictly zero out chroma on dead-black ink lines (<= 45 intensity) so ink stays pure black
     dark_ink = line_gray <= 45.0

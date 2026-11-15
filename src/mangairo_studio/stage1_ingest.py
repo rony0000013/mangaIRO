@@ -55,7 +55,7 @@ def extract_pdf_pages(pdf_path: Path, dpi: int = 300, max_pages: Optional[int] =
         limit = min(len(pdf.pages), max_pages) if (max_pages is not None and max_pages > 0) else len(pdf.pages)
         for idx in range(limit):
             page = pdf.pages[idx]
-            images = list(page.images.values())
+            images = list(page.get_images().values())
             if len(images) == 1:
                 pdf_img = pikepdf.PdfImage(images[0])
                 pil_img = pdf_img.as_pil_image().convert("RGB")
@@ -74,7 +74,7 @@ def extract_pdf_pages(pdf_path: Path, dpi: int = 300, max_pages: Optional[int] =
                     return [np.asarray(p, dtype=np.uint8) for p in pages]
                 except ImportError as exc:
                     raise RuntimeError(
-                        "Complex multi-object PDF page requires pypdfium2 (`uv sync --extra gpu`)."
+                        "Complex multi-object PDF page requires pypdfium2 (`uv sync`)."
                     ) from exc
     return pages
 
@@ -284,7 +284,7 @@ def iter_chapter_pages(
             try:
                 for i in range(limit):
                     page = pdf.pages[i]
-                    images = list(page.images.values())
+                    images = list(page.get_images().values())
                     if len(images) == 1:
                         pil_img = pikepdf.PdfImage(images[0]).as_pil_image().convert("RGB")
                         yield (f"page_{i:04d}.png", np.asarray(pil_img, dtype=np.uint8))
