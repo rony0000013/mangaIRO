@@ -221,10 +221,29 @@ Inspection of real 24-page execution telemetry in `output/vagabond_vol1_p24_v3/m
 * Promoted runtime-imported libraries (`psutil>=7.2.0`, `opencv-python>=5.0.0`, `scikit-image>=0.26.0`, `onnxruntime>=1.31.0`, `safetensors>=0.7.0`, `pypdfium2>=5.15.0`) into `[project.dependencies]` so `uv sync` installs a complete non-GPU environment.
 * Upgraded `[project.dependencies]` and `[project.optional-dependencies] gpu` bounds to late-2026 verified releases (`numpy 2.5.4`, `pillow 13.0.0`, `img2pdf 0.6.3`, `pikepdf 10.18.1`, `pydantic 2.14.3`, `pytest 9.2.0`, `torch 2.15.0`, `diffusers 0.43.0`, `torchao 0.18.0`, `transformers 5.23.0`, `qdrant-client 1.20.0`, `insightface 2.1`, `nvidia-ml-py 13.615.71`).
 
-### 5.4 Updated `TODO(agent)` Priorities
+### 5.4 Updated `TODO(agent)` Priorities (Historical Snapshot — See §6)
 
 1. **Wire `ToonOutSegmenter` to `birefnet_finetuned_toonout.pth` (or FP16 ONNX export)** to replace OpenCV GrabCut and tighten character boundary masks.
 2. **Wire `ComicTextDetectorWrapper` to `unet.safetensors` + `dbnet.safetensors`** for closed-contour balloon segmentation independent of Magi's text-box heuristics.
 3. **Wire GGUF Q4_K / `diffusers.ModularPipeline` path in `stage4_colorize.py`** (`FLUX-3-Image-Klein-AD-Q4_K.gguf` + `Qwen3-VL-4B-Instruct-AD-Q4_K.gguf`) and lower Stage 4 `chunk_size` to `16–24` to eliminate the 99% system RAM spike.
 4. **Re-benchmark `Vagabond Vol 1` (`--steps 16` vs `--steps 6`)** after the Pass 2 multi-reference fix to verify $\Delta E_{2000} < 4.5$.
 5. **Connect `CharacterMemoryBank` to `qdrant-client>=1.20.0`** local disk HNSW (`path=...`, `m=16, ef_construct=200`) for multi-volume character persistence.
+
+---
+
+## 6. Late-2026 Tiers 1–3 Upgrades & Model Stack Audit
+
+All three improvement tiers were implemented offline (CPU-only verified via `uv run pytest`; local RTX 4060 VRAM/RAM and visual $\Delta E_{2000}$ re-benchmarking still pending hardware access):
+
+### 6.1 Implemented Upgrades
+- **Stage 1 (`stage1_ingest.py`):** Added bounded 2-page lookahead canvas iterator `iter_chapter_canvases(..., stitch_spreads=True)` for R2L double-page spread stitching and exact split back in Stage 6. Parallelized `descreen_page_image` with bounded `ThreadPoolExecutor` waves, saved untouched `raw_*.png` scans for crisp Stage 5 bubble restoration, and wired *kantō-karā* official color page detection on the first 5 canvases.
+- **Stage 2 (`stage2_masks.py`, `model_registry.py`):** Split Phase I into **Phase I-A** (`MagiV3Analyzer`, `batch_sz=2`, `max_new_tokens=1024`, mid-gray square letterboxing, native 256-d embedding reuse, `detect_panel_fallback`, full unload) followed by **Phase I-B** (`ComicTextDetectorWrapper` ONNX/PyTorch/ROI-bounded closed-contour flood fill with boundary-leak rejection & 2px halo & dark-bg white SFX strokes; `ToonOutSegmenter` batched ONNX/PyTorch/GrabCut with `+10%` context padding).
+- **Stage 3 (`stage3_reid.py`):** Fixed 2–3 cluster collapse via global volume-wide **ABTT mean-centered constrained agglomerative clustering** (`cluster_volume_observations`), dual-view `DINOv3Extractor.extract_head_and_body`, real 5-point `SCRFD + ArcFace` alignment in `InsightFaceExtractor`, optional `AnimeFaceDetectorONNX` (`face_detect_v1.4_s.onnx`) frontal-face boost, balanced `compute_anchor_quality_score`, and optional local-disk `save_to_qdrant` / `load_from_qdrant` HNSW (`m=16, ef_construct=200`).
+- **Stage 4 (`stage4_colorize.py`):** Wired `city96/ComfyUI-GGUF` loader (`quant_mode`: `"hybrid"` default, `"gguf"`, `"int8"`, `"auto"`), persistent CPU-offloaded FLUX.2 VAE across chunks, `B=2` small-panel batching with OOM fallback, area-budget `_snap_to_multiple_of_16`, sliding-window scene cutback grouping (`lookback_window=8`), adaptive `item_steps` (`steps=12` default, `+4` Pass 1 anchors, `+2` splashes), and `chunk_size=20`.
+- **Stage 5 (`stage5_composite.py`):** Replaced discontinuous `mid_l` brightening with a $C^1$ smoothstep strictly non-brightening luminance modulation clamped $\le L_{\text{orig}}$ (pure ink desaturation $\le 45.0$), added `detect_white_void_ratio` driving selective retry (`ratio > 0.42`, `steps+4`, `seed+7919`), parallelized compositing, and restored bubbles directly from untouched `raw_*.png`.
+- **CLI & Studio UI (`cli.py`, `studio_ui.py`):** Fixed Pass 1 anchor race lock bug, re-enabled masked neutral-gray Pass 2 visual refs with framing gate, upgraded prompt builder to FLUX.3 native `<ref_image_k>` + `<obj_k>` 0–1000 bbox JSON layout table (affirmative-only, zero `"white"` priming), switched `has_drawn_scenery` to Sobel edge density, tightened `is_low_contrast_divider`, added full-spectrum k-means `classify_observed_char_palette`, added `--quant-mode`, `--chunk-size`, `--no-stitch-spreads`, Studio UI `quantMode` selector + live progress bar, and HTTP `403` path-traversal protection on `/api/image`.
+
+### 6.2 Late-2026 Model Stack Verdict (8 GB RTX 4060 Laptop)
+- **Colorizer:** Keep **FLUX.3 Image Klein** (5.6B, Oct 2026) as the fastest 8 GB backbone with native multi-ref and bbox layout prompts. `Qwen-Image-2.1` (7B) offers stronger editing fidelity at significantly higher offloaded latency; `FLUX.2 [klein] 9B` manga LoRA is tighter on 8 GB VRAM.
+- **Text Encoder:** Keep **Qwen3-VL-4B-Instruct** in **Q4_K GGUF** (`2.37 GiB`) via `city96/ComfyUI-GGUF`.
+- **Detection / Matting / Re-ID:** Keep **Magi v3** (SOTA unified detector), **comic-text-detector**, **BiRefNet + ToonOut** (prefer `sprited/birefnet-toonout-onnx` `birefnet-toonout-fp16.onnx`), and **DINOv3 ViT-S/16 ONNX** (`82.5 MiB`). **InsightFace `buffalo_s`** remains human-face-trained; drop in DeepGHS `face_detect_v1.4_s.onnx` for better anime frontal-face recall.

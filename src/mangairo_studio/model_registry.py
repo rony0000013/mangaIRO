@@ -38,6 +38,9 @@ class ModelPaths:
     qwen3_vl_4b_int8_path: Path
     qwen3_vl_4b_gguf_path: Path
     flux2_vae_path: Path
+    toonout_onnx_path: Path | None = None
+    ctd_onnx_path: Path | None = None
+    anime_face_onnx_path: Path | None = None
 
 
 def resolve_model_paths(models_dir: Path | str | None = None) -> ModelPaths:
@@ -57,6 +60,9 @@ def resolve_model_paths(models_dir: Path | str | None = None) -> ModelPaths:
         qwen3_vl_4b_int8_path=flux_dir / "qwen3vl_4b_int8_convrot.safetensors",
         qwen3_vl_4b_gguf_path=flux_dir / "Qwen3-VL-4B-Instruct-AD-Q4_K.gguf",
         flux2_vae_path=flux_dir / "flux2-vae.safetensors",
+        toonout_onnx_path=mangairo_dir / "toonout" / "birefnet-toonout-fp16.onnx",
+        ctd_onnx_path=mangairo_dir / "comic-text-detector" / "comictextdetector.onnx",
+        anime_face_onnx_path=mangairo_dir / "anime-face" / "face_detect_v1.4_s.onnx",
     )
 
 

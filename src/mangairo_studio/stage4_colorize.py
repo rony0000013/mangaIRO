@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import gc
+import importlib
+import importlib.util
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -21,6 +24,7 @@ from mangairo_studio.stage3_reid import cosine_similarity
 from mangairo_studio.stage5_composite import lab_to_rgb, rgb_to_lab
 
 BucketName = Literal["small_512x512", "medium_512x768", "large_1024x1024"]
+QuantMode = Literal["hybrid", "gguf", "int8", "auto"]
 
 BUCKET_MAX_BATCH_SIZE: Dict[BucketName, int] = {
     "small_512x512": 2,
@@ -175,21 +179,33 @@ def route_panel_colorizer_path(
 
 def group_panels_into_scenes(
     bg_embeddings: Sequence[np.ndarray],
-    sim_threshold: float = 0.72,
+    sim_threshold: float = 0.74,
+    lookback_window: int = 8,
 ) -> List[List[int]]:
-    """Group consecutive panels into coherent SceneGroups when DINOv3 bg cosine >= `0.72`."""
+    """Group panels into coherent SceneGroups via sliding-window lookback over recent scene anchors.
+
+    Handles manga shot/reverse-shot cutbacks (A -> B -> A) while preserving consecutive grouping.
+    """
     if not bg_embeddings:
         return []
     scenes: List[List[int]] = [[0]]
-    anchor_emb = np.asarray(bg_embeddings[0], dtype=np.float32)
+    scene_anchors: List[np.ndarray] = [np.asarray(bg_embeddings[0], dtype=np.float32)]
 
     for idx in range(1, len(bg_embeddings)):
         emb = np.asarray(bg_embeddings[idx], dtype=np.float32)
-        if cosine_similarity(anchor_emb, emb) >= sim_threshold:
-            scenes[-1].append(idx)
+        start_s = max(0, len(scene_anchors) - max(1, int(lookback_window)))
+        best_s = -1
+        best_sim = float(sim_threshold) - 1e-9
+        for s_idx in range(len(scene_anchors) - 1, start_s - 1, -1):
+            sim = cosine_similarity(scene_anchors[s_idx], emb)
+            if sim >= float(sim_threshold) and sim > best_sim:
+                best_sim = sim
+                best_s = s_idx
+        if best_s >= 0:
+            scenes[best_s].append(idx)
         else:
             scenes.append([idx])
-            anchor_emb = emb
+            scene_anchors.append(emb)
     return scenes
 
 
@@ -247,29 +263,151 @@ def apply_reinhard_scene_illuminant_transfer(
     return lab_to_rgb(out_lab)
 
 
-def _snap_to_multiple_of_16(w: int, h: int, max_side: int = 896) -> Tuple[int, int]:
-    """Scale `(w, h)` so max dimension <= `max_side` and both dims are multiples of 16."""
-    scale = min(1.0, float(max_side) / float(max(w, h, 1)))
-    nw = max(256, int(round((w * scale) / 16.0)) * 16)
-    nh = max(256, int(round((h * scale) / 16.0)) * 16)
+def _snap_to_multiple_of_16(
+    w: int, h: int, max_side: int = 896, min_side: int = 160
+) -> Tuple[int, int]:
+    """Size `(w, h)` by pixel-area budget (`max_side^2`) preserving exact aspect ratio.
+
+    Avoids distorting wide reaction strips or tall narrow panels while bounding DiT token count.
+    """
+    src_w = float(max(w, 1))
+    src_h = float(max(h, 1))
+    area_budget = float(max(min_side, max_side)) ** 2
+    scale = min(1.0, math.sqrt(area_budget / (src_w * src_h)))
+    # Keep extreme panoramic banners bounded to 1.5x max_side
+    longest_cap = float(max(min_side, int(round(max_side * 1.5))))
+    if max(src_w, src_h) * scale > longest_cap:
+        scale = longest_cap / max(src_w, src_h)
+
+    nw = max(min_side, int(round((src_w * scale) / 16.0)) * 16)
+    nh = max(min_side, int(round((src_h * scale) / 16.0)) * 16)
+    # Prevent single-axis inflation on very small crops while keeping multiples of 16
+    if nw < 16:
+        nw = 16
+    if nh < 16:
+        nh = 16
     return nw, nh
+
+
+def _discover_comfy_gguf_module() -> Optional[Any]:
+    """Locate `ComfyUI-GGUF` module (`city96/ComfyUI-GGUF`) without requiring hard installation."""
+    for name in ("ComfyUI-GGUF", "comfyui_gguf", "custom_nodes.ComfyUI-GGUF"):
+        mod = sys.modules.get(name)
+        if mod is not None and hasattr(mod, "loader") and hasattr(mod, "nodes"):
+            return mod
+
+    search_roots: List[Path] = []
+    env_comfy = os.environ.get("COMFYUI_DIR")
+    if env_comfy:
+        search_roots.append(Path(env_comfy))
+    search_roots.extend(
+        [
+            Path("D:/ComfyUI"),
+            Path("D:/ComfyUI/ComfyUI"),
+            Path("D:/ComfyUI/ComfyUI/ComfyUI/ComfyUI"),
+        ]
+    )
+    for root in search_roots:
+        gguf_dir = root / "custom_nodes" / "ComfyUI-GGUF"
+        init_py = gguf_dir / "__init__.py"
+        if init_py.exists() and (gguf_dir / "loader.py").exists() and (gguf_dir / "nodes.py").exists():
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "mangairo_comfyui_gguf",
+                    str(init_py),
+                    submodule_search_locations=[str(gguf_dir)],
+                )
+                if spec is None or spec.loader is None:
+                    continue
+                pkg = importlib.util.module_from_spec(spec)
+                sys.modules["mangairo_comfyui_gguf"] = pkg
+                spec.loader.exec_module(pkg)
+                loader_mod = importlib.import_module("mangairo_comfyui_gguf.loader")
+                ops_mod = importlib.import_module("mangairo_comfyui_gguf.ops")
+                nodes_mod = importlib.import_module("mangairo_comfyui_gguf.nodes")
+                return {
+                    "gguf_sd_loader": loader_mod.gguf_sd_loader,
+                    "gguf_clip_loader": loader_mod.gguf_clip_loader,
+                    "GGMLOps": ops_mod.GGMLOps,
+                    "GGUFModelPatcher": nodes_mod.GGUFModelPatcher,
+                }
+            except Exception as exc:
+                print(f"[Stage 4 GGUF] Found ComfyUI-GGUF at {gguf_dir} but import failed: {exc}", flush=True)
+    return None
+
+
+def _get_free_cuda_vram_gb() -> float:
+    """Return free CUDA VRAM in GiB, or 0.0 if CUDA is unavailable."""
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            free_b, _ = torch.cuda.mem_get_info()
+            return float(free_b) / (1024.0**3)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _merge_cond_pair(cond_a: Any, cond_b: Any) -> Optional[Any]:
+    """Attempt to batch two ComfyUI conditioning lists along batch dim for B=2 sampling."""
+    try:
+        import torch  # type: ignore
+
+        if not (isinstance(cond_a, list) and isinstance(cond_b, list) and len(cond_a) == len(cond_b) == 1):
+            return None
+        t_a, d_a = cond_a[0]
+        t_b, d_b = cond_b[0]
+        if not (isinstance(t_a, torch.Tensor) and isinstance(t_b, torch.Tensor)):
+            return None
+        if t_a.shape != t_b.shape:
+            return None
+        merged_t = torch.cat([t_a, t_b], dim=0)
+        merged_d: Dict[str, Any] = {}
+        for k, va in d_a.items():
+            vb = d_b.get(k)
+            if isinstance(va, torch.Tensor) and isinstance(vb, torch.Tensor) and va.shape == vb.shape:
+                merged_d[k] = torch.cat([va, vb], dim=0)
+            elif k == "reference_latents":
+                if not (isinstance(va, list) and isinstance(vb, list) and len(va) == len(vb)):
+                    return None
+                merged_refs = []
+                for ra, rb in zip(va, vb):
+                    if isinstance(ra, torch.Tensor) and isinstance(rb, torch.Tensor) and ra.shape == rb.shape:
+                        merged_refs.append(torch.cat([ra, rb], dim=0))
+                    else:
+                        return None
+                merged_d[k] = merged_refs
+            elif va == vb:
+                merged_d[k] = va
+            else:
+                return None
+        return [[merged_t, merged_d]]
+    except Exception:
+        return None
 
 
 class Flux3KleinColorizer:
     """Sequential 8GB-VRAM ComfyUI executor for FLUX.3 Image Klein + Qwen3-VL-4B + FLUX.2 VAE.
 
-    Note: Official `black-forest-labs/flux-3-image-klein` (distilled) targets 12-16 steps (CFG 1.0);
-    `steps=8` is the balanced vivid default for 8GB chapter throughput without white under-colored patches.
+    Supports `quant_mode`:
+    - `"hybrid"` (default): Qwen3-VL-4B Q4_K GGUF (2.37 GiB) + FLUX.3 Klein INT8 DiT (5.56 GiB)
+    - `"gguf"`: Both Qwen3-VL-4B Q4_K and FLUX.3 Klein Q4_K GGUF (lowest VRAM, fits desktop open)
+    - `"int8"`: Native ComfyUI INT8 safetensors for both models
+    - `"auto"`: Selects GGUF DiT if free CUDA VRAM < 6.2 GiB, else INT8 DiT (with GGUF encoder)
     """
 
     def __init__(
         self,
         model_dir: Path | str | None = None,
-        steps: int = 8,
+        steps: int = 12,
         cfg: float = 1.0,
         seed: int = 42,
         enable_model_cpu_offload: bool = True,
         enable_vae_tiling: bool = True,
+        quant_mode: QuantMode = "hybrid",
+        ref_max_side: int = 320,
+        enable_small_batching: bool = True,
     ) -> None:
         self.paths = resolve_model_paths(model_dir)
         self.steps = steps
@@ -277,6 +415,9 @@ class Flux3KleinColorizer:
         self.seed = seed
         self.enable_model_cpu_offload = enable_model_cpu_offload
         self.enable_vae_tiling = enable_vae_tiling
+        self.quant_mode: QuantMode = quant_mode
+        self.ref_max_side = int(ref_max_side)
+        self.enable_small_batching = bool(enable_small_batching)
 
     def _load_flux2_vae(self) -> Any:
         """Load FLUX.2 VAE via ComfyUI's metadata-aware safetensors loader."""
@@ -288,17 +429,101 @@ class Flux3KleinColorizer:
         )
         return comfy.sd.VAE(sd=vae_sd, metadata=vae_meta)
 
-    def _encode_prompts_stage4a(self, prompts: List[str]) -> List[Tuple[Any, Any]]:
-        """Stage 4A: Load Qwen3-VL-4B on GPU, encode all prompts, then evict CLIP to reclaim VRAM."""
+    @staticmethod
+    def _offload_vae_to_cpu(vae: Any) -> None:
+        try:
+            import comfy.model_management as mm  # type: ignore
+            import torch  # type: ignore
+
+            if hasattr(vae, "first_stage_model") and vae.first_stage_model is not None:
+                vae.first_stage_model.to("cpu")
+            mm.soft_empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def _load_clip_encoder(self) -> Any:
+        """Load Qwen3-VL-4B text encoder (GGUF Q4_K in hybrid/gguf/auto, INT8 fallback)."""
         import comfy.model_management as mm  # type: ignore
         import comfy.sd  # type: ignore
-        import torch  # type: ignore
 
-        clip = comfy.sd.load_clip(
+        want_gguf = self.quant_mode in ("hybrid", "gguf", "auto")
+        if want_gguf and self.paths.qwen3_vl_4b_gguf_path.exists():
+            gguf_api = _discover_comfy_gguf_module()
+            if isinstance(gguf_api, dict):
+                try:
+                    sd = gguf_api["gguf_clip_loader"](str(self.paths.qwen3_vl_4b_gguf_path))
+                    clip = comfy.sd.load_text_encoder_state_dicts(
+                        clip_type=comfy.sd.CLIPType.FLUX3,
+                        state_dicts=[sd],
+                        model_options={
+                            "custom_operations": gguf_api["GGMLOps"],
+                            "initial_device": mm.text_encoder_offload_device(),
+                        },
+                        embedding_directory=str(self.paths.models_root),
+                    )
+                    clip.patcher = gguf_api["GGUFModelPatcher"].clone(clip.patcher)
+                    print("[Stage 4A] Loaded Qwen3-VL-4B Q4_K GGUF encoder.", flush=True)
+                    return clip
+                except Exception as exc:
+                    print(f"[Stage 4A] GGUF encoder load failed ({exc}); falling back to INT8.", flush=True)
+            else:
+                print(
+                    "[Stage 4A] ComfyUI-GGUF not found; falling back to Qwen3-VL-4B INT8 safetensors.",
+                    flush=True,
+                )
+
+        return comfy.sd.load_clip(
             ckpt_paths=[str(self.paths.qwen3_vl_4b_int8_path)],
             embedding_directory=str(self.paths.models_root),
             clip_type=comfy.sd.CLIPType.FLUX3,
         )
+
+    def _load_dit_model(self) -> Any:
+        """Load FLUX.3 Klein DiT (GGUF Q4_K in gguf/auto-low-VRAM, INT8 otherwise)."""
+        import comfy.sd  # type: ignore
+
+        use_gguf = self.quant_mode == "gguf"
+        if self.quant_mode == "auto":
+            free_gb = _get_free_cuda_vram_gb()
+            if 0.0 < free_gb < 6.2:
+                use_gguf = True
+
+        if use_gguf and self.paths.flux3_klein_gguf_path.exists():
+            gguf_api = _discover_comfy_gguf_module()
+            if isinstance(gguf_api, dict):
+                try:
+                    loaded = gguf_api["gguf_sd_loader"](str(self.paths.flux3_klein_gguf_path))
+                    if isinstance(loaded, tuple) and len(loaded) == 2:
+                        sd, extra = loaded
+                    else:
+                        sd, extra = loaded, {}
+                    kwargs_dm: Dict[str, Any] = {
+                        "model_options": {"custom_operations": gguf_api["GGMLOps"]},
+                    }
+                    if isinstance(extra, dict) and extra.get("metadata"):
+                        kwargs_dm["metadata"] = extra["metadata"]
+                    model = comfy.sd.load_diffusion_model_state_dict(sd, **kwargs_dm)
+                    if model is not None:
+                        model = gguf_api["GGUFModelPatcher"].clone(model)
+                        print("[Stage 4C] Loaded FLUX.3 Klein Q4_K GGUF DiT.", flush=True)
+                        return model
+                except Exception as exc:
+                    print(f"[Stage 4C] GGUF DiT load failed ({exc}); falling back to INT8.", flush=True)
+            else:
+                print(
+                    "[Stage 4C] ComfyUI-GGUF not found; falling back to FLUX.3 Klein INT8 safetensors.",
+                    flush=True,
+                )
+
+        return comfy.sd.load_diffusion_model(str(self.paths.flux3_klein_int8_path))
+
+    def _encode_prompts_stage4a(self, prompts: List[str]) -> List[Tuple[Any, Any]]:
+        """Stage 4A: Load Qwen3-VL-4B on GPU, encode all unique prompts, then evict CLIP to reclaim VRAM."""
+        import torch  # type: ignore
+
+        clip = self._load_clip_encoder()
         encoded_pairs: List[Tuple[Any, Any]] = []
         prompt_cache: Dict[str, Any] = {}
         with torch.inference_mode():
@@ -336,6 +561,8 @@ class Flux3KleinColorizer:
                 str(out_pt),
                 "--model-dir",
                 str(self.paths.models_root),
+                "--quant-mode",
+                self.quant_mode,
             ]
             subprocess.run(cmd, check=True)
             payload = torch.load(out_pt, weights_only=False)
@@ -351,23 +578,24 @@ class Flux3KleinColorizer:
         max_side: int = 768,
         seeds: Optional[List[int]] = None,
         max_sides: Optional[List[int]] = None,
-        chunk_size: int = 48,
+        chunk_size: int = 20,
         on_chunk_complete: Optional[Any] = None,
+        item_steps: Optional[List[int]] = None,
     ) -> List[np.ndarray]:
         """Execute Stage 4A -> Stage 4B -> Stage 4C end-to-end across a batch of panels/sheets.
 
-        `line_art_images` items may be RGB/gray `np.ndarray` or filesystem paths loaded lazily per chunk.
-        When `on_chunk_complete(start, end, chunk_outputs)` is provided, chunks are streamed without
-        retaining all decoded images in RAM.
+        Reuses a single CPU-offloaded FLUX.2 VAE across chunks to eliminate redundant safetensors disk reads.
         """
         if not line_art_images:
             return []
         if len(line_art_images) != len(prompts):
             raise ValueError("line_art_images and prompts must have equal length.")
 
-        # Stage 4A: Encode all prompts once with Qwen3-VL-4B INT8 and offload immediately
         t_enc = time.perf_counter()
-        print(f"[Stage 4A] Encoding {len(prompts)} prompts with Qwen3-VL-4B...", flush=True)
+        print(
+            f"[Stage 4A] Encoding {len(prompts)} prompts with Qwen3-VL-4B ({self.quant_mode})...",
+            flush=True,
+        )
         if type(self)._encode_prompts_stage4a is Flux3KleinColorizer._encode_prompts_stage4a:
             prompt_conds = self._encode_prompts_isolated(prompts)
         else:
@@ -382,36 +610,50 @@ class Flux3KleinColorizer:
         total_chunks = (total_items + eff_chunk - 1) // eff_chunk
         all_outputs: List[np.ndarray] = []
         t_chunks = time.perf_counter()
-        for chunk_idx, start in enumerate(range(0, total_items, eff_chunk), start=1):
-            t_c = time.perf_counter()
-            end = min(total_items, start + eff_chunk)
-            sub_refs = reference_lists[start:end] if reference_lists else None
-            sub_seeds = seeds[start:end] if seeds else None
-            sub_sides = max_sides[start:end] if max_sides else None
-            chunk_outs = self._colorize_encoded_chunk(
-                line_art_images=list(line_art_images[start:end]),
-                prompt_conds=prompt_conds[start:end],
-                reference_lists=sub_refs,
-                max_side=max_side,
-                seeds=sub_seeds,
-                max_sides=sub_sides,
-            )
-            for p_idx in range(start, end):
-                prompt_conds[p_idx] = None  # type: ignore[call-overload]
-            if on_chunk_complete is not None:
-                on_chunk_complete(start, end, chunk_outs)
-            else:
-                all_outputs.extend(chunk_outs)
-            del chunk_outs
-            gc.collect()
-            elapsed = time.perf_counter() - t_chunks
-            rate = end / max(elapsed, 1e-6)
-            eta = (total_items - end) / max(rate, 1e-6)
-            print(
-                f"[Stage 4C] Chunk {chunk_idx}/{total_chunks} ({end}/{total_items} panels) "
-                f"in {time.perf_counter() - t_c:.1f}s | elapsed {elapsed:.0f}s | ETA {eta:.0f}s",
-                flush=True,
-            )
+        persistent_vae = None
+        try:
+            persistent_vae = self._load_flux2_vae()
+        except Exception:
+            persistent_vae = None
+
+        try:
+            for chunk_idx, start in enumerate(range(0, total_items, eff_chunk), start=1):
+                t_c = time.perf_counter()
+                end = min(total_items, start + eff_chunk)
+                sub_refs = reference_lists[start:end] if reference_lists else None
+                sub_seeds = seeds[start:end] if seeds else None
+                sub_sides = max_sides[start:end] if max_sides else None
+                sub_steps = item_steps[start:end] if item_steps else None
+                chunk_outs = self._colorize_encoded_chunk(
+                    line_art_images=list(line_art_images[start:end]),
+                    prompt_conds=prompt_conds[start:end],
+                    reference_lists=sub_refs,
+                    max_side=max_side,
+                    seeds=sub_seeds,
+                    max_sides=sub_sides,
+                    item_steps=sub_steps,
+                    vae=persistent_vae,
+                )
+                for p_idx in range(start, end):
+                    prompt_conds[p_idx] = None  # type: ignore[call-overload]
+                if on_chunk_complete is not None:
+                    on_chunk_complete(start, end, chunk_outs)
+                else:
+                    all_outputs.extend(chunk_outs)
+                del chunk_outs
+                gc.collect()
+                elapsed = time.perf_counter() - t_chunks
+                rate = end / max(elapsed, 1e-6)
+                eta = (total_items - end) / max(rate, 1e-6)
+                print(
+                    f"[Stage 4C] Chunk {chunk_idx}/{total_chunks} ({end}/{total_items} panels) "
+                    f"in {time.perf_counter() - t_c:.1f}s | elapsed {elapsed:.0f}s | ETA {eta:.0f}s",
+                    flush=True,
+                )
+        finally:
+            if persistent_vae is not None:
+                del persistent_vae
+            evict_comfy_models()
         return all_outputs
 
     def _colorize_encoded_chunk(
@@ -422,18 +664,19 @@ class Flux3KleinColorizer:
         max_side: int,
         seeds: Optional[List[int]],
         max_sides: Optional[List[int]] = None,
+        item_steps: Optional[List[int]] = None,
+        vae: Any = None,
     ) -> List[np.ndarray]:
-        """Run Stage 4B (VAE encode) -> Stage 4C (DiT sample) -> VAE decode for a chunk <= 48 items."""
+        """Run Stage 4B (VAE encode) -> Stage 4C (DiT sample, B=2 where safe) -> VAE decode."""
         import comfy.model_management as mm  # type: ignore
         import comfy.samplers  # type: ignore
-        import comfy.sd  # type: ignore
         import torch  # type: ignore
         from comfy_extras.nodes_custom_sampler import Noise_RandomNoise, SamplerCustomAdvanced  # type: ignore
         from comfy_extras.nodes_edit_model import ReferenceLatent  # type: ignore
         from comfy_extras.nodes_flux import Flux2Scheduler  # type: ignore
 
-        # Stage 4B: Load FLUX.2 VAE and encode reference latents
-        vae = self._load_flux2_vae()
+        owns_vae = vae is None
+        cur_vae = self._load_flux2_vae() if owns_vae else vae
 
         def _rgb_to_flux_tensor(arr: np.ndarray, tw: int, th: int) -> torch.Tensor:
             if arr.ndim == 2:
@@ -446,7 +689,7 @@ class Flux3KleinColorizer:
             ) / 255.0
             return torch.from_numpy(resized)[None, ...]  # [1, H, W, 3]
 
-        prepared_items: List[Tuple[int, int, int, int, Any, Any]] = []
+        prepared_items: List[Tuple[int, int, int, int, int, int, Any, Any]] = []
         with torch.inference_mode():
             for idx, (img_item, (pos, neg)) in enumerate(zip(line_art_images, prompt_conds)):
                 if isinstance(img_item, (str, Path)):
@@ -457,86 +700,164 @@ class Flux3KleinColorizer:
                 orig_h, orig_w = img_arr.shape[:2]
                 cur_max_side = max_sides[idx] if max_sides and idx < len(max_sides) else max_side
                 tw, th = _snap_to_multiple_of_16(orig_w, orig_h, max_side=cur_max_side)
+                cur_steps = int(item_steps[idx]) if item_steps and idx < len(item_steps) else int(self.steps)
 
                 pos_cur, neg_cur = pos, neg
                 refs = reference_lists[idx] if reference_lists and idx < len(reference_lists) else []
-                # Image 1 is always the target line-art / grayscale image to preserve structure
+                # Image 0 (<ref_image_0>) is target line-art; compact char/scene refs use ref_max_side (320px)
                 all_ref_imgs = [img_arr] + list(refs)
                 for r_idx, r_img in enumerate(all_ref_imgs):
-                    rw, rh = _snap_to_multiple_of_16(r_img.shape[1], r_img.shape[0], max_side=cur_max_side)
-                    r_tensor = _rgb_to_flux_tensor(r_img, tw if r_idx == 0 else rw, th if r_idx == 0 else rh)
-                    r_latent = vae.encode(r_tensor[..., :3])
+                    if r_idx == 0:
+                        rw, rh = tw, th
+                    else:
+                        rw, rh = _snap_to_multiple_of_16(
+                            r_img.shape[1], r_img.shape[0], max_side=self.ref_max_side, min_side=128
+                        )
+                    r_tensor = _rgb_to_flux_tensor(r_img, rw, rh)
+                    r_latent = cur_vae.encode(r_tensor[..., :3])
                     pos_cur = ReferenceLatent.execute(pos_cur, {"samples": r_latent})[0]
                     neg_cur = ReferenceLatent.execute(neg_cur, {"samples": r_latent})[0]
 
-                prepared_items.append((orig_w, orig_h, tw, th, pos_cur, neg_cur))
+                prepared_items.append((orig_w, orig_h, tw, th, cur_steps, len(refs), pos_cur, neg_cur))
 
-        del vae
-        evict_comfy_models()
+        if owns_vae:
+            del cur_vae
+            evict_comfy_models()
+        else:
+            self._offload_vae_to_cpu(cur_vae)
 
-        # Stage 4C: Load FLUX.3 Klein INT8 DiT, run sampling, then offload DiT before VAE decode
-        unet = comfy.sd.load_diffusion_model(str(self.paths.flux3_klein_int8_path))
-        sampled_latents: List[Tuple[int, int, torch.Tensor]] = []
+        # Stage 4C: Load FLUX.3 Klein DiT (INT8 or GGUF Q4_K)
+        unet = self._load_dit_model()
+        sampled_latents: List[Optional[Tuple[int, int, torch.Tensor]]] = [None] * len(prepared_items)
         sampler = comfy.samplers.sampler_object("euler")
+        processed = [False] * len(prepared_items)
+
+        def _sample_single(idx: int) -> None:
+            orig_w, orig_h, tw, th, cur_steps, _, pos_cur, neg_cur = prepared_items[idx]
+            cur_seed = seeds[idx] if seeds and idx < len(seeds) else (self.seed + idx)
+            empty_latent = torch.zeros(
+                [1, 128, th // 16, tw // 16], device=mm.intermediate_device()
+            )
+            sigmas = Flux2Scheduler.execute(cur_steps, tw, th)[0]
+            guider = comfy.samplers.CFGGuider(unet)
+            guider.set_conds(pos_cur, neg_cur)
+            guider.set_cfg(self.cfg)
+            noise_obj = Noise_RandomNoise(cur_seed)
+            _, out_denoised = SamplerCustomAdvanced.execute(
+                noise=noise_obj,
+                guider=guider,
+                sampler=sampler,
+                sigmas=sigmas,
+                latent_image={"samples": empty_latent},
+            )
+            sampled_latents[idx] = (orig_w, orig_h, out_denoised["samples"].detach().cpu())
+            processed[idx] = True
+            prepared_items[idx] = None  # type: ignore[call-overload]
+            del pos_cur, neg_cur, guider, empty_latent, sigmas, noise_obj, out_denoised
+
         try:
             with torch.inference_mode():
                 for idx in range(len(prepared_items)):
-                    orig_w, orig_h, tw, th, pos_cur, neg_cur = prepared_items[idx]
-                    prepared_items[idx] = None  # type: ignore[call-overload]
-                    cur_seed = seeds[idx] if seeds and idx < len(seeds) else (self.seed + idx)
-                    empty_latent = torch.zeros(
-                        [1, 128, th // 16, tw // 16], device=mm.intermediate_device()
-                    )
-                    sigmas = Flux2Scheduler.execute(self.steps, tw, th)[0]
-                    guider = comfy.samplers.CFGGuider(unet)
-                    guider.set_conds(pos_cur, neg_cur)
-                    guider.set_cfg(self.cfg)
-                    noise_obj = Noise_RandomNoise(cur_seed)
-                    _, out_denoised = SamplerCustomAdvanced.execute(
-                        noise=noise_obj,
-                        guider=guider,
-                        sampler=sampler,
-                        sigmas=sigmas,
-                        latent_image={"samples": empty_latent},
-                    )
-                    sampled_latents.append((orig_w, orig_h, out_denoised["samples"].detach().cpu()))
-                    del pos_cur, neg_cur, guider, empty_latent, sigmas, noise_obj, out_denoised
+                    if processed[idx]:
+                        continue
+                    item_i = prepared_items[idx]
+                    orig_w_i, orig_h_i, tw_i, th_i, st_i, nrefs_i, pos_i, neg_i = item_i
+
+                    # Attempt true B=2 batching for identical-size small panels with <= 1 ref
+                    pair_idx = -1
+                    if self.enable_small_batching and tw_i * th_i <= 512 * 560 and nrefs_i <= 1:
+                        for j in range(idx + 1, len(prepared_items)):
+                            if processed[j]:
+                                continue
+                            it_j = prepared_items[j]
+                            if it_j[2] == tw_i and it_j[3] == th_i and it_j[4] == st_i and it_j[5] == nrefs_i:
+                                pair_idx = j
+                                break
+
+                    if pair_idx >= 0:
+                        it_j = prepared_items[pair_idx]
+                        m_pos = _merge_cond_pair(pos_i, it_j[6])
+                        m_neg = _merge_cond_pair(neg_i, it_j[7])
+                        if m_pos is not None and m_neg is not None:
+                            try:
+                                cur_seed = seeds[idx] if seeds and idx < len(seeds) else (self.seed + idx)
+                                empty_lat2 = torch.zeros(
+                                    [2, 128, th_i // 16, tw_i // 16], device=mm.intermediate_device()
+                                )
+                                sigmas2 = Flux2Scheduler.execute(st_i, tw_i, th_i)[0]
+                                guider2 = comfy.samplers.CFGGuider(unet)
+                                guider2.set_conds(m_pos, m_neg)
+                                guider2.set_cfg(self.cfg)
+                                noise2 = Noise_RandomNoise(cur_seed)
+                                _, out2 = SamplerCustomAdvanced.execute(
+                                    noise=noise2,
+                                    guider=guider2,
+                                    sampler=sampler,
+                                    sigmas=sigmas2,
+                                    latent_image={"samples": empty_lat2},
+                                )
+                                lat2 = out2["samples"].detach().cpu()
+                                sampled_latents[idx] = (orig_w_i, orig_h_i, lat2[0:1])
+                                sampled_latents[pair_idx] = (it_j[0], it_j[1], lat2[1:2])
+                                processed[idx] = True
+                                processed[pair_idx] = True
+                                prepared_items[idx] = None  # type: ignore[call-overload]
+                                prepared_items[pair_idx] = None  # type: ignore[call-overload]
+                                del m_pos, m_neg, guider2, empty_lat2, sigmas2, noise2, out2, lat2
+                                continue
+                            except RuntimeError:
+                                mm.soft_empty_cache()
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+
+                    _sample_single(idx)
         finally:
             del prepared_items, unet
             evict_comfy_models()
 
         # Decode sampled latents with FLUX.2 VAE
-        vae = self._load_flux2_vae()
+        dec_vae = self._load_flux2_vae() if owns_vae else vae
         outputs: List[np.ndarray] = []
         try:
             with torch.inference_mode():
-                for orig_w, orig_h, lat_samples in sampled_latents:
-                    if self.enable_vae_tiling and hasattr(vae, "decode_tiled"):
-                        decoded = vae.decode_tiled(lat_samples)
+                for entry in sampled_latents:
+                    assert entry is not None
+                    orig_w, orig_h, lat_samples = entry
+                    if self.enable_vae_tiling and hasattr(dec_vae, "decode_tiled"):
+                        decoded = dec_vae.decode_tiled(lat_samples)
                     else:
-                        decoded = vae.decode(lat_samples)
+                        decoded = dec_vae.decode(lat_samples)
                     img_np = np.clip(decoded[0].detach().cpu().numpy() * 255.0, 0, 255).round().astype(np.uint8)
                     pil_out = Image.fromarray(img_np).resize((orig_w, orig_h), Image.Resampling.LANCZOS)
                     outputs.append(np.asarray(pil_out, dtype=np.uint8))
         finally:
-            del vae
-            evict_comfy_models()
+            if owns_vae:
+                del dec_vae
+                evict_comfy_models()
+            else:
+                self._offload_vae_to_cpu(dec_vae)
 
         return outputs
 
 
 def build_8gb_colorizer_pipeline(
     model_dir: Path | str | None = None,
-    steps: int = 8,
+    steps: int = 12,
     cfg: float = 1.0,
+    quant_mode: QuantMode = "hybrid",
+    ref_max_side: int = 320,
+    enable_small_batching: bool = True,
 ) -> Flux3KleinColorizer:
-    """Initialize 8GB VRAM-safe FLUX.3 Image Klein INT8 + Qwen3-VL-4B + FLUX.2 VAE colorizer."""
+    """Initialize 8GB VRAM-safe FLUX.3 Image Klein + Qwen3-VL-4B + FLUX.2 VAE colorizer."""
     return Flux3KleinColorizer(
         model_dir=model_dir,
         steps=steps,
         cfg=cfg,
         enable_model_cpu_offload=True,
         enable_vae_tiling=True,
+        quant_mode=quant_mode,
+        ref_max_side=ref_max_side,
+        enable_small_batching=enable_small_batching,
     )
 
 
@@ -548,10 +869,16 @@ def _worker_main() -> None:
     parser.add_argument("--encode-json", type=Path, required=True)
     parser.add_argument("--out-pt", type=Path, required=True)
     parser.add_argument("--model-dir", type=Path, default=None)
+    parser.add_argument(
+        "--quant-mode",
+        type=str,
+        default="hybrid",
+        choices=["hybrid", "gguf", "int8", "auto"],
+    )
     args = parser.parse_args()
 
     unique_prompts: List[str] = json.loads(args.encode_json.read_text(encoding="utf-8"))
-    colorizer = Flux3KleinColorizer(model_dir=args.model_dir)
+    colorizer = Flux3KleinColorizer(model_dir=args.model_dir, quant_mode=args.quant_mode)  # type: ignore[arg-type]
     pairs = colorizer._encode_prompts_stage4a(unique_prompts)
     unique_pos = [pos for pos, _ in pairs]
     base_neg = pairs[0][1] if pairs else None

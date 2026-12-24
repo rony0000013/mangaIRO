@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 import numpy as np
 from PIL import Image
+
+BlendMode = Literal["chroma_lock", "hybrid", "multiply"]
 
 
 def rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
@@ -31,8 +33,19 @@ def fuse_luminance_line_art(
     color_panel_rgb: np.ndarray,
     high_dpi_line_map: np.ndarray,
     gamma: float = 1.15,
+    blend_mode: BlendMode = "multiply",
+    base_gray: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Upscale colorized panel (Lanczos-4), denoise chroma speckles, and fuse crisp high-DPI line art."""
+    """Upscale colorized panel (Lanczos-4), denoise chroma speckles, and fuse crisp high-DPI line art.
+
+    Supported `blend_mode` values:
+    - `"chroma_lock"`: Strict Photoshop-style Color blend — preserves the exact `L*` luminance of
+      `base_gray` (or `high_dpi_line_map`) and injects only denoised `(a*, b*)` chroma.
+    - `"hybrid"`: Pixel-perfect `base_gray` luminance lock on all ink, shading, and mid-tones,
+      allowing gentle non-brightening `L*` dipping only on flat near-white regions (`>= 195`)
+      where the colorizer added chroma so skin/clothes/sky can hold color in sRGB.
+    - `"multiply"`: Smoothstep non-brightening modulation over the colorizer's `L*`.
+    """
     import cv2  # type: ignore
 
     target_h, target_w = high_dpi_line_map.shape[:2]
@@ -55,21 +68,61 @@ def fuse_luminance_line_art(
     lab[..., 1] = cv2.bilateralFilter(lab[..., 1], d=5, sigmaColor=20.0, sigmaSpace=4.0)
     lab[..., 2] = cv2.bilateralFilter(lab[..., 2], d=5, sigmaColor=20.0, sigmaSpace=4.0)
 
-    orig_l = np.maximum(lab[..., 0], 1.0)
-    line_norm = np.clip(line_gray / 255.0, 0.0, 1.0)
-    hi_l = lab[..., 0] * (line_norm ** float(gamma))
-    # Prevent shadow x shadow double-darkening in mid-gray hatching while keeping pure black ink solid
-    mid_l = np.clip(0.55 * (lab[..., 0] * (line_norm ** 0.50)) + 0.45 * (line_norm * 100.0), 0.0, 100.0)
-    new_l = np.where(line_gray <= 45.0, hi_l, np.where(line_norm >= 0.82, hi_l, mid_l))
-    lab[..., 0] = new_l
+    flux_l = lab[..., 0]
+    flux_l_safe = np.maximum(flux_l, 1.0)
+
+    if blend_mode in ("chroma_lock", "hybrid"):
+        if base_gray is not None:
+            raw_g = (
+                base_gray.mean(axis=-1).astype(np.float32)
+                if base_gray.ndim == 3
+                else base_gray.astype(np.float32)
+            )
+            if raw_g.shape[:2] != (target_h, target_w):
+                raw_g = cv2.resize(raw_g, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            raw_g = line_gray
+
+        base_l = rgb_to_lab(np.clip(raw_g, 0.0, 255.0).astype(np.uint8))[..., 0]
+        if blend_mode == "chroma_lock":
+            new_l = base_l
+            # Taper (a*, b*) smoothly near pure white so Lab->sRGB never clips and shifts L*
+            white_gamut = np.clip((100.0 - base_l) / 30.0, 0.0, 1.0)
+            lab[..., 1] *= white_gamut
+            lab[..., 2] *= white_gamut
+        else:
+            # Hybrid: lock all ink/shading/mid-tones to base_l; only dip flat bright areas where color exists
+            flux_chroma = np.hypot(lab[..., 1], lab[..., 2])
+            t_bright = np.clip((raw_g - 195.0) / 50.0, 0.0, 1.0)
+            t_bright = t_bright * t_bright * (3.0 - 2.0 * t_bright)
+            t_chroma = np.clip((flux_chroma - 6.0) / 14.0, 0.0, 1.0)
+            t_chroma = t_chroma * t_chroma * (3.0 - 2.0 * t_chroma)
+            w_dip = t_bright * t_chroma
+            # Never brighten above base_l, and cap downward dip on pure white at 28 L-units
+            dipped_l = np.maximum(base_l - 28.0, np.minimum(base_l, flux_l))
+            new_l = (1.0 - w_dip) * base_l + w_dip * dipped_l
+            new_l = np.minimum(base_l, new_l)
+
+        lab[..., 0] = np.clip(new_l, 0.0, 100.0)
+        dark_ink = np.minimum(line_gray, raw_g) <= 45.0
+    else:
+        line_norm = np.clip(line_gray / 255.0, 0.0, 1.0)
+        pure_mult = flux_l * (line_norm ** float(gamma))
+        soft_mult = flux_l * (0.35 + 0.65 * (line_norm ** 0.85))
+        # C1 smoothstep transition so anti-aliased edges and screentones never brighten dark regions
+        t = np.clip((180.0 - line_gray) / 115.0, 0.0, 1.0)
+        t_s = t * t * (3.0 - 2.0 * t)
+        new_l = np.minimum(flux_l, t_s * pure_mult + (1.0 - t_s) * soft_mult)
+        new_l = np.where(line_gray <= 45.0, pure_mult, new_l)
+        lab[..., 0] = np.clip(new_l, 0.0, 100.0)
+        dark_ink = line_gray <= 45.0
 
     # Attenuate chroma proportionally when hatching darkens luminance to avoid sRGB orange/neon clipping
-    chroma_scale = np.clip(new_l / np.maximum(orig_l, 15.0), 0.48, 1.0)
+    chroma_scale = np.clip(new_l / np.maximum(flux_l_safe, 15.0), 0.48, 1.0)
     lab[..., 1] *= chroma_scale
     lab[..., 2] *= chroma_scale
 
     # Strictly zero out chroma on dead-black ink lines (<= 45 intensity) so ink stays pure black
-    dark_ink = line_gray <= 45.0
     lab[..., 1][dark_ink] = 0.0
     lab[..., 2][dark_ink] = 0.0
 
@@ -206,3 +259,49 @@ def compute_character_delta_e2000(
     lab_a = rgb_to_lab(rgb_a)[ma].mean(axis=0, keepdims=True)
     lab_b = rgb_to_lab(rgb_b)[mb].mean(axis=0, keepdims=True)
     return float(deltaE_ciede2000(lab_a, lab_b)[0])
+
+
+def detect_white_void_ratio(
+    color_rgb: np.ndarray,
+    orig_gray: np.ndarray,
+    bubble_mask: Optional[np.ndarray] = None,
+    l_thresh: float = 92.0,
+    chroma_thresh: float = 4.5,
+) -> float:
+    """Compute fraction of non-bubble, non-ink pixels that remain near-white/uncolored.
+
+    Used after Stage 4 decoding to trigger selective higher-step retries on washed-out panels.
+    """
+    gray = orig_gray[..., :3].mean(axis=-1) if orig_gray.ndim == 3 else orig_gray
+    c_arr = color_rgb[..., :3] if color_rgb.ndim == 3 else np.stack([color_rgb] * 3, axis=-1)
+    if gray.shape[:2] != c_arr.shape[:2]:
+        import cv2  # type: ignore
+
+        gray = cv2.resize(
+            gray.astype(np.float32), (c_arr.shape[1], c_arr.shape[0]), interpolation=cv2.INTER_AREA
+        )
+
+    valid = gray > 60
+    if bubble_mask is not None:
+        bm = bubble_mask > 0
+        if bm.shape[:2] != c_arr.shape[:2]:
+            import cv2  # type: ignore
+
+            bm = (
+                cv2.resize(
+                    bm.astype(np.uint8), (c_arr.shape[1], c_arr.shape[0]), interpolation=cv2.INTER_NEAREST
+                )
+                > 0
+            )
+        valid = valid & (~bm)
+
+    valid_count = int(np.count_nonzero(valid))
+    if valid_count < 64:
+        return 0.0
+
+    # Fast RGB prefilter avoids full-image Lab conversion for vividly colored panels
+    pixels = c_arr[valid]
+    lab_vals = rgb_to_lab(pixels[None, ...])[0]
+    chroma = np.sqrt(lab_vals[:, 1] ** 2 + lab_vals[:, 2] ** 2)
+    is_void = (lab_vals[:, 0] > float(l_thresh)) & (chroma < float(chroma_thresh))
+    return float(np.count_nonzero(is_void)) / float(valid_count)

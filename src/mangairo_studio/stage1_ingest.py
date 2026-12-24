@@ -315,6 +315,71 @@ def load_chapter_pages(
     return list(iter_chapter_pages(input_path, dpi=dpi, max_pages=max_pages))
 
 
+def iter_chapter_canvases(
+    input_path: Path,
+    dpi: int = 300,
+    max_pages: Optional[int] = None,
+    stitch_spreads: bool = True,
+):
+    """Yield `(canvas_name, canvas_rgb, spread_meta, orig_page_names)` with 2-page spread stitching.
+
+    Uses a bounded 2-page lookahead buffer so volume-scale archives stay memory-safe.
+    """
+    page_iter = iter(iter_chapter_pages(input_path, dpi=dpi, max_pages=max_pages))
+    idx = 0
+    buffered: Optional[Tuple[str, np.ndarray]] = None
+
+    while True:
+        if buffered is not None:
+            name_r, img_r = buffered
+            buffered = None
+        else:
+            try:
+                name_r, img_r = next(page_iter)
+            except StopIteration:
+                break
+
+        ar_r = compute_page_aspect_ratio(img_r)
+        if stitch_spreads and 0.58 <= ar_r <= 0.85:
+            try:
+                name_l, img_l = next(page_iter)
+            except StopIteration:
+                meta = SpreadMetadata(page_indices=(idx,), is_stitched_spread=False, aspect_ratio=ar_r)
+                yield (name_r, img_r, meta, (name_r,))
+                idx += 1
+                break
+
+            ar_l = compute_page_aspect_ratio(img_l)
+            if 0.58 <= ar_l <= 0.85 and img_r.shape[0] == img_l.shape[0]:
+                canvases, metas = detect_and_stitch_double_spread(
+                    page_right=img_r,
+                    page_left=img_l,
+                    page_idx_right=idx,
+                    page_idx_left=idx + 1,
+                )
+                if len(canvases) == 1 and metas[0].is_stitched_spread:
+                    canvas_name = f"spread_{idx:04d}_{idx + 1:04d}.png"
+                    yield (canvas_name, canvases[0], metas[0], (name_r, name_l))
+                    idx += 2
+                    continue
+                # Not a spread: yield right page now, keep left page buffered to pair with next page
+                yield (name_r, img_r, metas[0], (name_r,))
+                buffered = (name_l, img_l)
+                idx += 1
+                continue
+
+            # Left page isn't single-page aspect ratio or height mismatch: emit right page and buffer left
+            meta_r = SpreadMetadata(page_indices=(idx,), is_stitched_spread=False, aspect_ratio=ar_r)
+            yield (name_r, img_r, meta_r, (name_r,))
+            buffered = (name_l, img_l)
+            idx += 1
+            continue
+
+        meta = SpreadMetadata(page_indices=(idx,), is_stitched_spread=False, aspect_ratio=ar_r)
+        yield (name_r, img_r, meta, (name_r,))
+        idx += 1
+
+
 def descreen_page_image(
     image: np.ndarray,
     r_min: int = 18,

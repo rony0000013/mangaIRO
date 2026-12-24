@@ -386,9 +386,9 @@ class MagiV3Analyzer:
 
         def _generate_with_bos_guard(*args: Any, **kwargs: Any) -> Any:
             kwargs.setdefault("bad_words_ids", [[0, 0]])
-            # Greedy decoding with 512 token cap cuts Magi v3 latency ~2.5x vs 3-beam search
+            # Greedy decoding with 1024 token cap avoids truncation on dense multi-character manga pages
             kwargs["num_beams"] = 1
-            kwargs["max_new_tokens"] = min(int(kwargs.get("max_new_tokens", 512)), 512)
+            kwargs["max_new_tokens"] = min(int(kwargs.get("max_new_tokens", 1024)), 1024)
             out_ids = _orig_generate(*args, **kwargs)
             if bos_id is not None and isinstance(out_ids, torch.Tensor) and out_ids.ndim == 2:
                 missing = ~(out_ids == bos_id).any(dim=1)
@@ -431,6 +431,17 @@ class MagiV3Analyzer:
         y2 = max(y1 + 1, min(img_h, max(coords[1], coords[3])))
         return BoundingBox(int(x1), int(y1), int(x2), int(y2))
 
+    @staticmethod
+    def _letterbox_square(img: Image.Image, size: int = 768, fill: Tuple[int, int, int] = (128, 128, 128)) -> Image.Image:
+        """Pad crop to square preserving aspect ratio before resizing onto Magi's encoder input."""
+        w, h = img.size
+        if w <= 0 or h <= 0:
+            return Image.new("RGB", (size, size), fill)
+        side = max(w, h)
+        canvas = Image.new("RGB", (side, side), fill)
+        canvas.paste(img, ((side - w) // 2, (side - h) // 2))
+        return canvas.resize((size, size), Image.Resampling.BICUBIC)
+
     def _encode_character_crops_batched(self, pil_img: Image.Image, characters: List[BoundingBox]) -> List[np.ndarray]:
         """Encode all character crops on a page in micro-batches onto Magi's 256-d embedding space."""
         import torch
@@ -438,11 +449,11 @@ class MagiV3Analyzer:
         if not characters:
             return []
         crops = [
-            pil_img.crop((c_box.x1, c_box.y1, c_box.x2, c_box.y2)).resize((768, 768))
+            self._letterbox_square(pil_img.crop((c_box.x1, c_box.y1, c_box.x2, c_box.y2)), size=768)
             for c_box in characters
         ]
         vecs: List[np.ndarray] = []
-        batch_sz = 6
+        batch_sz = 2
         for start in range(0, len(crops), batch_sz):
             sub_crops = crops[start : start + batch_sz]
             pix = self.processor.image_processor(sub_crops, return_tensors="pt")["pixel_values"].to(
@@ -456,6 +467,40 @@ class MagiV3Analyzer:
             normed = np.where(norms > 1e-8, arr / np.maximum(norms, 1e-8), arr).astype(np.float32)
             vecs.extend(normed[i] for i in range(normed.shape[0]))
         return vecs
+
+    def detect_panel_fallback(
+        self, pil_img: Image.Image, panel_box: BoundingBox
+    ) -> Tuple[List[BoundingBox], List[np.ndarray]]:
+        """Re-run Magi v3 on a single panel crop to recover characters missed at full-page scale."""
+        import torch
+
+        if self.model is None or self.processor is None:
+            return [], []
+        pw, ph = panel_box.width, panel_box.height
+        if pw < 32 or ph < 32:
+            return [], []
+        crop_pil = pil_img.crop((panel_box.x1, panel_box.y1, panel_box.x2, panel_box.y2))
+        with torch.no_grad():
+            try:
+                det = self.model.predict_detections_and_associations([crop_pil], self.processor)[0]
+            except (IndexError, RuntimeError, Exception):
+                return [], []
+        raw_chars = det.get("characters", [])
+        if not raw_chars:
+            return [], []
+        boxes: List[BoundingBox] = []
+        for coords in raw_chars:
+            local_b = self._to_bbox(coords, pw, ph)
+            boxes.append(
+                BoundingBox(
+                    panel_box.x1 + local_b.x1,
+                    panel_box.y1 + local_b.y1,
+                    panel_box.x1 + local_b.x2,
+                    panel_box.y1 + local_b.y2,
+                )
+            )
+        embeds = self._encode_character_crops_batched(pil_img, boxes)
+        return boxes, embeds
 
     def _build_layout_from_det(
         self,
@@ -488,7 +533,28 @@ class MagiV3Analyzer:
         else:
             ocr_texts = [""] * len(text_blocks)
 
-        char_embeds = self._encode_character_crops_batched(pil_img, characters)
+        det_embeds = det.get("character_embeddings")
+        char_embeds: List[np.ndarray] = []
+        if (
+            isinstance(det_embeds, (list, tuple, np.ndarray))
+            and len(det_embeds) == len(characters)
+            and len(characters) > 0
+        ):
+            parsed: List[np.ndarray] = []
+            valid_native = True
+            for emb in det_embeds:
+                arr = np.asarray(emb, dtype=np.float32).reshape(-1)
+                if arr.size < 256:
+                    valid_native = False
+                    break
+                arr = arr[:256]
+                norm = float(np.linalg.norm(arr))
+                parsed.append((arr / norm) if norm > 1e-8 else arr)
+            if valid_native:
+                char_embeds = parsed
+
+        if not char_embeds and characters:
+            char_embeds = self._encode_character_crops_batched(pil_img, characters)
         return PageLayoutGraph(
             panels_r2l=panels_r2l,
             characters=characters,
@@ -542,12 +608,229 @@ class MagiV3Analyzer:
 
 
 class ComicTextDetectorWrapper:
-    """Text & speech-bubble mask builder backed by `D:\\models\\mangairo\\comic-text-detector` + flood-fill."""
+    """Text & speech-bubble mask builder backed by `comic-text-detector` (ONNX / PyTorch) + ROI flood-fill."""
 
     def __init__(self, model_dir: Path | str | None = None) -> None:
         paths = resolve_model_paths(model_dir)
         self.ctd_dir = Path(paths.comic_text_detector_dir)
-        self.weights_verified = (self.ctd_dir / "unet.safetensors").exists()
+        self.onnx_path = Path(paths.ctd_onnx_path) if paths.ctd_onnx_path is not None else (self.ctd_dir / "comictextdetector.onnx")
+        self.weights_verified = (self.ctd_dir / "unet.safetensors").exists() or self.onnx_path.exists()
+        self.backend_name: str = "contour_floodfill"
+        self._ort_session: Any = None
+        self._pt_model: Any = None
+        self._loaded = False
+
+    def load(self) -> str:
+        """Attempt to load CTD ONNX or local PyTorch TextDetBase wrapper; fall back to ROI flood-fill."""
+        if self._loaded:
+            return self.backend_name
+        self._loaded = True
+
+        # Backend 1: ONNX comictextdetector.onnx (preferred fast CPU/CUDA path)
+        if self.onnx_path.exists():
+            try:
+                import onnxruntime as ort  # type: ignore
+
+                avail = ort.get_available_providers()
+                providers = (
+                    ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                    if "CUDAExecutionProvider" in avail
+                    else ["CPUExecutionProvider"]
+                )
+                self._ort_session = ort.InferenceSession(str(self.onnx_path), providers=providers)
+                self.backend_name = "ctd_onnx"
+                return self.backend_name
+            except Exception as exc:
+                print(f"[Stage 2 CTD] ONNX load failed ({exc}); falling back to contour flood-fill.", flush=True)
+
+        # Backend 2: Installed comic_text_detector / local basemodel.py + split safetensors
+        unet_p = self.ctd_dir / "unet.safetensors"
+        yolo_p = self.ctd_dir / "yolo-v5.safetensors"
+        dbnet_p = self.ctd_dir / "dbnet.safetensors"
+        if unet_p.exists() and yolo_p.exists() and dbnet_p.exists():
+            try:
+                import torch  # type: ignore
+                from safetensors.torch import load_file  # type: ignore
+
+                basemodel_mod = None
+                for mod_name in ("comic_text_detector.basemodel", "basemodel"):
+                    try:
+                        basemodel_mod = importlib.import_module(mod_name)
+                        break
+                    except ImportError:
+                        continue
+                if basemodel_mod is None and (self.ctd_dir / "basemodel.py").exists():
+                    if str(self.ctd_dir) not in sys.path:
+                        sys.path.insert(0, str(self.ctd_dir))
+                    basemodel_mod = importlib.import_module("basemodel")
+
+                if basemodel_mod is not None and hasattr(basemodel_mod, "TextDetBase"):
+                    dev = "cuda" if torch.cuda.is_available() else "cpu"
+                    model = basemodel_mod.TextDetBase()
+                    state_dict: Dict[str, Any] = {}
+                    for prefix, sf_path in (("blk_det.", yolo_p), ("text_seg.", unet_p), ("text_det.", dbnet_p)):
+                        sub_sd = load_file(str(sf_path), device="cpu")
+                        for k, v in sub_sd.items():
+                            state_dict[k if k.startswith(prefix) else f"{prefix}{k}"] = v
+                    model.load_state_dict(state_dict, strict=False)
+                    model = model.to(dev).eval()
+                    self._pt_model = model
+                    self.backend_name = "ctd_pytorch"
+                    return self.backend_name
+            except Exception as exc:
+                print(f"[Stage 2 CTD] PyTorch load unavailable ({exc}); using ROI flood-fill.", flush=True)
+
+        self.backend_name = "contour_floodfill"
+        return self.backend_name
+
+    def unload(self) -> None:
+        """Release CTD ONNX/PyTorch sessions."""
+        self._ort_session = None
+        self._pt_model = None
+        self._loaded = False
+        self.backend_name = "contour_floodfill"
+        gc.collect()
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+
+    def _predict_text_mask(self, page_gray_or_rgb: np.ndarray) -> Optional[np.ndarray]:
+        """Run CTD neural text segmentation returning binary `(H, W)` uint8 mask, or `None`."""
+        import cv2  # type: ignore
+
+        if not self._loaded:
+            self.load()
+        if self._ort_session is None and self._pt_model is None:
+            return None
+
+        h, w = page_gray_or_rgb.shape[:2]
+        rgb = (
+            np.stack([page_gray_or_rgb] * 3, axis=-1)
+            if page_gray_or_rgb.ndim == 2
+            else page_gray_or_rgb[..., :3]
+        )
+        in_size = 1024
+        scale = min(in_size / float(max(w, 1)), in_size / float(max(h, 1)))
+        nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+        resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+        canvas = np.zeros((in_size, in_size, 3), dtype=np.float32)
+        canvas[:nh, :nw] = resized.astype(np.float32) / 255.0
+        inp = np.transpose(canvas, (2, 0, 1))[None, ...]  # [1, 3, 1024, 1024]
+
+        try:
+            if self._ort_session is not None:
+                in_name = self._ort_session.get_inputs()[0].name
+                outs = self._ort_session.run(None, {in_name: inp})
+                # CTD ONNX outputs (blks, mask, lines_map); pick 4D single-channel mask tensor
+                mask_pred = next((o for o in outs if o.ndim == 4 and o.shape[1] == 1), outs[-1])
+                mask_2d = np.squeeze(mask_pred)
+            else:
+                import torch  # type: ignore
+
+                dev = next(self._pt_model.parameters()).device
+                with torch.no_grad():
+                    _, mask_pred, _ = self._pt_model(torch.from_numpy(inp).to(dev))
+                    mask_2d = np.squeeze(mask_pred.detach().float().cpu().numpy())
+            if mask_2d.ndim != 2:
+                return None
+            if float(np.max(mask_2d)) > 1.0 or float(np.min(mask_2d)) < 0.0:
+                mask_2d = 1.0 / (1.0 + np.exp(-np.clip(mask_2d, -20.0, 20.0)))
+            mh, mw = mask_2d.shape[:2]
+            crop_h = max(1, int(round(nh * (mh / float(in_size)))))
+            crop_w = max(1, int(round(nw * (mw / float(in_size)))))
+            cropped = mask_2d[:crop_h, :crop_w]
+            prob_full = cv2.resize(cropped.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+            return (prob_full >= 0.35).astype(np.uint8)
+        except Exception:
+            return None
+
+    def _roi_closed_bubble_fill(
+        self,
+        gray: np.ndarray,
+        tb: BoundingBox,
+        ink_contour_threshold: int = 125,
+        max_comp_px: int = 12000,
+    ) -> np.ndarray:
+        """Flood-fill closed white balloon strictly within a local ROI with 1-2px ink gap bridging."""
+        import cv2  # type: ignore
+
+        h, w = gray.shape[:2]
+        pad_x = max(48, int(tb.width * 1.1))
+        pad_y = max(48, int(tb.height * 1.1))
+        rx0, ry0 = max(0, tb.x1 - pad_x), max(0, tb.y1 - pad_y)
+        rx1, ry1 = min(w, tb.x2 + pad_x), min(h, tb.y2 + pad_y)
+        roi = gray[ry0:ry1, rx0:rx1]
+        rh, rw = roi.shape[:2]
+        if rh < 4 or rw < 4:
+            return np.zeros((h, w), dtype=np.uint8)
+
+        # Bridge 1-2px breaks in ink borders BEFORE flood-fill so open hair/tail seams cannot leak
+        ink_barrier = (roi <= ink_contour_threshold).astype(np.uint8)
+        gap_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        bridged_barrier = cv2.dilate(ink_barrier, gap_kernel, iterations=1)
+        bright_roi = ((1 - bridged_barrier) * 255).astype(np.uint8)
+        # Re-open seed search on raw bright pixels if barrier closed thin spaces between glyphs
+        raw_bright = roi > ink_contour_threshold
+
+        # Candidate interior seeds near tb center and offsets
+        cx_loc = int(round(tb.center[0])) - rx0
+        cy_loc = int(round(tb.center[1])) - ry0
+        dx = max(4, tb.width // 6)
+        dy = max(4, tb.height // 6)
+        cand_offsets = [(0, 0), (-dx, 0), (dx, 0), (0, -dy), (0, dy)]
+        seeds: List[Tuple[int, int]] = []
+        for ox, oy in cand_offsets:
+            sx = max(0, min(rw - 1, cx_loc + ox))
+            sy = max(0, min(rh - 1, cy_loc + oy))
+            if bright_roi[sy, sx] > 0:
+                seeds.append((sx, sy))
+            else:
+                y0_s, y1_s = max(0, sy - 10), min(rh, sy + 11)
+                x0_s, x1_s = max(0, sx - 10), min(rw, sx + 11)
+                ys_l, xs_l = np.where((bright_roi[y0_s:y1_s, x0_s:x1_s] > 0) & raw_bright[y0_s:y1_s, x0_s:x1_s])
+                if ys_l.size > 0:
+                    seeds.append((x0_s + int(xs_l[0]), y0_s + int(ys_l[0])))
+
+        best_comp = np.zeros((rh, rw), dtype=np.uint8)
+        best_area = 0
+        padded = np.pad(bright_roi, 1, mode="constant", constant_values=128)
+        seen_mask = np.zeros((rh, rw), dtype=bool)
+        for sx, sy in seeds:
+            if seen_mask[sy, sx]:
+                continue
+            ff_mask = np.zeros((rh + 4, rw + 4), dtype=np.uint8)
+            flags = 4 | cv2.FLOODFILL_MASK_ONLY | (255 << 8)
+            _, _, _, rect = cv2.floodFill(
+                padded, ff_mask, (sx + 1, sy + 1), 255, loDiff=0, upDiff=0, flags=flags
+            )
+            bx, by, bw_r, bh_r = rect
+            comp_pad = ff_mask[2 : rh + 2, 2 : rw + 2] > 0
+            seen_mask |= comp_pad
+            area = int(np.count_nonzero(comp_pad))
+            if area == 0 or area > max_comp_px:
+                continue
+            # Reject any component touching the ROI boundary (open/broken contour leak guard)
+            if bx <= 1 or by <= 1 or (bx + bw_r - 1) >= rw or (by + bh_r - 1) >= rh:
+                continue
+            if area > best_area:
+                best_area = area
+                best_comp = comp_pad.astype(np.uint8)
+
+        if best_area == 0:
+            return np.zeros((h, w), dtype=np.uint8)
+
+        comp_u8 = best_comp * 255
+        contours, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cv2.drawContours(comp_u8, contours, -1, 255, thickness=cv2.FILLED)
+        full = np.zeros((h, w), dtype=np.uint8)
+        # Re-expand 1px to recover pixels eaten by the 3x3 contour-bridging barrier
+        full[ry0:ry1, rx0:rx1] = binary_dilate_disk((comp_u8 > 0).astype(np.uint8), radius=1)
+        return full
 
     def build_bubble_and_sfx_masks(
         self,
@@ -556,56 +839,59 @@ class ComicTextDetectorWrapper:
         is_essential_text: Optional[List[bool]] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return `(M_bubble, M_sfx_dilated, M_sfx_halo)` binary uint8 masks."""
+        import cv2  # type: ignore
+
         gray = gray_page.mean(axis=-1) if gray_page.ndim == 3 else gray_page
         h, w = gray.shape[:2]
 
+        ctd_text_mask = self._predict_text_mask(gray_page)
         bubble_mask = np.zeros((h, w), dtype=np.uint8)
         sfx_stroke_mask = np.zeros((h, w), dtype=np.uint8)
-        max_page_bubble_px = max(4500, int(0.06 * h * w))
+        max_page_bubble_px = max(4500, int(0.045 * h * w))
 
         for idx, tb in enumerate(text_boxes):
-            cx, cy = tb.center
             essential = is_essential_text[idx] if is_essential_text and idx < len(is_essential_text) else True
-            max_comp = min(max_page_bubble_px, max(4500, int(tb.area * (8 if essential else 2.5))))
-            comp = flood_fill_speech_bubble_mask(
-                gray,
-                [(int(round(cx)), int(round(cy)))],
-                ink_contour_threshold=115,
-                max_component_pixels=max_comp,
+            max_comp = min(max_page_bubble_px, max(4500, int(tb.area * (5.0 if essential else 2.2))))
+            comp = self._roi_closed_bubble_fill(
+                gray, tb, ink_contour_threshold=125, max_comp_px=max_comp
             )
             comp_area = int(np.count_nonzero(comp))
             is_valid_bubble = False
-            if max(48, int(0.35 * max(tb.area, 1))) <= comp_area < int(0.90 * max_comp):
+            if max(48, int(0.35 * max(tb.area, 1))) <= comp_area < int(0.95 * max_comp):
                 ys_c, xs_c = np.where(comp > 0)
                 bbox_w = int(xs_c.max()) - int(xs_c.min()) + 1
                 bbox_h = int(ys_c.max()) - int(ys_c.min()) + 1
-                if bbox_w <= max(140, int(3.5 * max(tb.width, 1))) and bbox_h <= max(
-                    140, int(3.5 * max(tb.height, 1))
+                if bbox_w <= max(140, int(3.2 * max(tb.width, 1))) and bbox_h <= max(
+                    140, int(3.2 * max(tb.height, 1))
                 ):
                     bbox_area = max(1, bbox_w * bbox_h)
                     fill_ratio = float(comp_area) / float(bbox_area)
                     mean_bright = float(np.mean(gray[comp > 0]))
-                    # Reject sprawling non-bubble kimono sleeves/sky or tight white SFX halos
-                    min_solidity = 0.46 if essential else 0.56
-                    min_bright = 200.0 if essential else 215.0
+                    min_solidity = 0.50 if essential else 0.58
+                    min_bright = 210.0 if essential else 220.0
                     if fill_ratio >= min_solidity and mean_bright >= min_bright:
                         is_valid_bubble = True
 
             if is_valid_bubble:
-                # Closed speech bubble or caption box: follow flood-filled interior + 3px anti-aliased edge
-                # without ever stamping a rigid bounding rectangle onto surrounding artwork.
-                enclosed = binary_dilate_disk(comp, radius=3)
+                # Tight 1px edge dilation preserves crisp borders without whitening adjacent artwork
+                enclosed = binary_dilate_disk(comp, radius=1)
                 bubble_mask = np.maximum(bubble_mask, enclosed)
             else:
                 region = gray[tb.y1 : tb.y2, tb.x1 : tb.x2]
                 if region.size == 0:
                     continue
+                ctd_roi = (
+                    ctd_text_mask[tb.y1 : tb.y2, tb.x1 : tb.x2]
+                    if ctd_text_mask is not None
+                    else None
+                )
                 if essential and float(np.mean(region >= 220)) >= 0.55:
-                    # Boundaryless white speech dialogue: preserve crisp white padding ONLY within 6px of glyphs
-                    # so adjacent open white hair strands can still be colorized cleanly.
+                    # Boundaryless white dialogue: tight 2px halo around glyphs only so hair/faces stay colored
                     text_glyphs = (region <= 95).astype(np.uint8)
-                    glyph_halo = binary_dilate_disk(text_glyphs, radius=6) > 0
-                    white_dialogue = (((region >= 200) & glyph_halo) | (region <= 85)).astype(np.uint8)
+                    if ctd_roi is not None and int(np.count_nonzero(ctd_roi)) > 0:
+                        text_glyphs = np.maximum(text_glyphs, ctd_roi)
+                    glyph_halo = binary_dilate_disk(text_glyphs, radius=2) > 0
+                    white_dialogue = (((region >= 205) & glyph_halo) | (region <= 85)).astype(np.uint8)
                     bubble_mask[tb.y1 : tb.y2, tb.x1 : tb.x2] = np.maximum(
                         bubble_mask[tb.y1 : tb.y2, tb.x1 : tb.x2],
                         white_dialogue,
@@ -613,12 +899,22 @@ class ComicTextDetectorWrapper:
                     continue
                 med_val = float(np.median(region))
                 if med_val >= 120.0:
-                    # Dark lettering on bright/midtone surface: capture thin dark ink strokes only
                     strokes = (region <= 75).astype(np.uint8)
                 else:
-                    # White/outlined SFX over dark screentone: preserve bright white lettering strokes only,
-                    # avoiding masking the surrounding dark background rectangle.
-                    strokes = (region >= 185).astype(np.uint8)
+                    # White/outlined SFX over dark screentone: require bright stroke components adjacent to dark bg
+                    bright_raw = (region >= 205).astype(np.uint8)
+                    dark_bg = (region <= 90).astype(np.uint8)
+                    dark_near = binary_dilate_disk(dark_bg, radius=2) > 0
+                    num_lbl, lbl_map = cv2.connectedComponents(bright_raw)
+                    filtered = np.zeros_like(bright_raw)
+                    for lbl_id in range(1, num_lbl):
+                        c_mask = lbl_map == lbl_id
+                        if bool(np.any(c_mask & dark_near)):
+                            filtered[c_mask] = 1
+                    strokes = filtered
+                if ctd_roi is not None and int(np.count_nonzero(ctd_roi)) > 0:
+                    ctd_dil = binary_dilate_disk(ctd_roi, radius=2)
+                    strokes = (strokes & ctd_dil).astype(np.uint8)
                 if float(np.mean(strokes)) <= 0.45:
                     sfx_stroke_mask[tb.y1 : tb.y2, tb.x1 : tb.x2] = np.maximum(
                         sfx_stroke_mask[tb.y1 : tb.y2, tb.x1 : tb.x2],
@@ -631,36 +927,161 @@ class ComicTextDetectorWrapper:
 
 
 class ToonOutSegmenter:
-    """Character foreground segmentation guided by `D:\\models\\mangairo\\toonout` + GrabCut refinement."""
+    """Character foreground segmentation via BiRefNet+ToonOut (ONNX / PyTorch) with GrabCut fallback."""
+
+    IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+    IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
 
     def __init__(self, model_dir: Path | str | None = None) -> None:
         paths = resolve_model_paths(model_dir)
         self.checkpoint_path = Path(paths.toonout_checkpoint)
-        self.checkpoint_verified = self.checkpoint_path.exists()
+        self.onnx_candidates = [
+            p
+            for p in (
+                paths.toonout_onnx_path,
+                self.checkpoint_path.parent / "birefnet-toonout-fp16.onnx",
+                self.checkpoint_path.parent / "birefnet-toonout.onnx",
+            )
+            if p is not None
+        ]
+        self.checkpoint_verified = self.checkpoint_path.exists() or any(p.exists() for p in self.onnx_candidates)
+        self.backend_name: str = "grabcut_fallback"
+        self._ort_session: Any = None
+        self._pt_model: Any = None
+        self._pt_device: str = "cpu"
+        self._loaded = False
 
-    def segment_character_in_box(
-        self,
-        page_rgb: np.ndarray,
-        char_box: BoundingBox,
-        bubble_mask: Optional[np.ndarray] = None,
-    ) -> np.ndarray:
-        """Extract clean character foreground mask `(H, W)` uint8 inside `char_box`."""
+    def load(self) -> str:
+        """Load ToonOut ONNX (preferred) or BiRefNet PyTorch `.pth`; fall back to GrabCut safely."""
+        if self._loaded:
+            return self.backend_name
+        self._loaded = True
+
+        # Backend 1: ONNX FP16/FP32 (`sprited/birefnet-toonout-onnx`)
+        for onnx_path in self.onnx_candidates:
+            if onnx_path.exists():
+                try:
+                    import onnxruntime as ort  # type: ignore
+
+                    avail = ort.get_available_providers()
+                    providers = (
+                        ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                        if "CUDAExecutionProvider" in avail
+                        else ["CPUExecutionProvider"]
+                    )
+                    self._ort_session = ort.InferenceSession(str(onnx_path), providers=providers)
+                    self.backend_name = "toonout_onnx"
+                    return self.backend_name
+                except Exception as exc:
+                    print(f"[Stage 2 ToonOut] ONNX load failed ({exc}); trying PyTorch.", flush=True)
+
+        # Backend 2: PyTorch BiRefNet + birefnet_finetuned_toonout.pth
+        if self.checkpoint_path.exists():
+            try:
+                import torch  # type: ignore
+                from transformers import AutoModelForImageSegmentation  # type: ignore
+
+                local_repo_dir = self.checkpoint_path.parent / "BiRefNet"
+                src = str(local_repo_dir) if local_repo_dir.exists() else "ZhengPeng7/BiRefNet"
+                model = AutoModelForImageSegmentation.from_pretrained(
+                    src, trust_remote_code=True, local_files_only=local_repo_dir.exists()
+                )
+                raw_sd = torch.load(str(self.checkpoint_path), map_location="cpu", weights_only=True)
+                if isinstance(raw_sd, dict) and "state_dict" in raw_sd:
+                    raw_sd = raw_sd["state_dict"]
+                cleaned_sd = {
+                    (k[7:] if k.startswith("module.") else k): v for k, v in raw_sd.items()
+                }
+                model.load_state_dict(cleaned_sd, strict=False)
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                dtype = torch.float16 if dev == "cuda" else torch.float32
+                model = model.to(device=dev, dtype=dtype).eval()
+                self._pt_model = model
+                self._pt_device = dev
+                self.backend_name = "toonout_birefnet_pth"
+                return self.backend_name
+            except Exception as exc:
+                print(
+                    f"[Stage 2 ToonOut] BiRefNet .pth unavailable ({exc}); falling back to GrabCut.",
+                    flush=True,
+                )
+
+        print(
+            "[Stage 2 ToonOut] Running GrabCut fallback (place birefnet-toonout-fp16.onnx in toonout/ for 99.5% anime matting).",
+            flush=True,
+        )
+        self.backend_name = "grabcut_fallback"
+        return self.backend_name
+
+    def unload(self) -> None:
+        """Unload ToonOut ONNX/PyTorch model from GPU/RAM."""
+        self._ort_session = None
+        self._pt_model = None
+        self._loaded = False
+        self.backend_name = "grabcut_fallback"
+        gc.collect()
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+
+    def _preprocess_1024(self, crop_rgb: np.ndarray) -> np.ndarray:
+        arr = crop_rgb[..., :3] if crop_rgb.ndim == 3 else np.stack([crop_rgb] * 3, axis=-1)
+        pil_img = Image.fromarray(arr.astype(np.uint8)).resize((1024, 1024), Image.Resampling.BILINEAR)
+        x = np.asarray(pil_img, dtype=np.float32) / 255.0
+        x = np.transpose(x, (2, 0, 1))[None, ...]
+        return ((x - self.IMAGENET_MEAN) / self.IMAGENET_STD).astype(np.float32)
+
+    def _run_neural_crops(self, padded_crops: List[np.ndarray]) -> Optional[List[np.ndarray]]:
+        """Run ToonOut ONNX or PyTorch on a list of RGB crops, returning float32 `[0, 1]` alpha masks."""
+        if not padded_crops:
+            return []
+        if not self._loaded:
+            self.load()
+        if self._ort_session is None and self._pt_model is None:
+            return None
+
+        batch_x = np.concatenate([self._preprocess_1024(c) for c in padded_crops], axis=0)
+        try:
+            if self._ort_session is not None:
+                in_name = self._ort_session.get_inputs()[0].name
+                # ONNX export typically expects batch=1; iterate safely if dynamic batch unsupported
+                if len(padded_crops) == 1:
+                    raw_masks = self._ort_session.run(None, {in_name: batch_x})[0]
+                else:
+                    outs = [
+                        self._ort_session.run(None, {in_name: batch_x[i : i + 1]})[0]
+                        for i in range(len(padded_crops))
+                    ]
+                    raw_masks = np.concatenate(outs, axis=0)
+                return [
+                    np.clip(np.squeeze(raw_masks[i]).astype(np.float32), 0.0, 1.0)
+                    for i in range(len(padded_crops))
+                ]
+
+            import torch  # type: ignore
+
+            dtype = torch.float16 if self._pt_device == "cuda" else torch.float32
+            t_in = torch.from_numpy(batch_x).to(device=self._pt_device, dtype=dtype)
+            with torch.no_grad():
+                out = self._pt_model(t_in)
+                preds = out[-1] if isinstance(out, (list, tuple)) else out
+                probs = preds.sigmoid().float().cpu().numpy()
+            return [
+                np.clip(np.squeeze(probs[i]).astype(np.float32), 0.0, 1.0)
+                for i in range(len(padded_crops))
+            ]
+        except Exception:
+            return None
+
+    def _grabcut_crop(self, crop: np.ndarray) -> np.ndarray:
+        """Fallback B&W-aware GrabCut + central ellipse safety mask for a character crop."""
         import cv2  # type: ignore
 
-        h, w = page_rgb.shape[:2]
-        full_mask = np.zeros((h, w), dtype=np.uint8)
-        x1, y1, x2, y2 = (
-            max(0, char_box.x1),
-            max(0, char_box.y1),
-            min(w, char_box.x2),
-            min(h, char_box.y2),
-        )
-        bw, bh = x2 - x1, y2 - y1
-        if bw < 8 or bh < 8:
-            full_mask[y1:y2, x1:x2] = 1
-            return full_mask
-
-        crop = page_rgb[y1:y2, x1:x2]
+        bh, bw = crop.shape[:2]
         max_dim = max(bw, bh)
         work_scale = min(1.0, 192.0 / float(max_dim))
         sw = max(8, int(round(bw * work_scale)))
@@ -692,18 +1113,70 @@ class ToonOutSegmenter:
             fg_small[pad_y // 2 : sh - pad_y // 2, pad_x // 2 : sw - pad_x // 2] = 1
 
         if int(np.sum(fg_small)) < int(0.10 * sw * sh):
-            # Fallback to central ellipse if GrabCut under-segments high-key line art
             cy, cx = sh // 2, sw // 2
             yy, xx = np.ogrid[:sh, :sw]
             fg_small = (((yy - cy) / max(1.0, sh * 0.44)) ** 2 + ((xx - cx) / max(1.0, sw * 0.40)) ** 2 <= 1.0).astype(np.uint8)
 
-        fg = (
+        return (
             cv2.resize(fg_small, (bw, bh), interpolation=cv2.INTER_NEAREST)
             if (sw, sh) != (bw, bh)
             else fg_small
         )
 
-        full_mask[y1:y2, x1:x2] = fg
-        if bubble_mask is not None:
-            full_mask = (full_mask & (1 - (bubble_mask > 0).astype(np.uint8))).astype(np.uint8)
-        return full_mask
+    def segment_characters_batch(
+        self,
+        page_rgb: np.ndarray,
+        char_boxes: List[BoundingBox],
+        bubble_mask: Optional[np.ndarray] = None,
+        context_pad_ratio: float = 0.10,
+    ) -> List[np.ndarray]:
+        """Batch-segment all character boxes on a page with +10% context padding."""
+        import cv2  # type: ignore
+
+        if not char_boxes:
+            return []
+        h, w = page_rgb.shape[:2]
+        b_bin = (bubble_mask > 0).astype(np.uint8) if bubble_mask is not None else None
+        results: List[np.ndarray] = [np.zeros((h, w), dtype=np.uint8) for _ in char_boxes]
+
+        valid_entries: List[Tuple[int, int, int, int, int, int, int, int, int]] = []
+        padded_crops: List[np.ndarray] = []
+        for idx, cb in enumerate(char_boxes):
+            x1, y1, x2, y2 = max(0, cb.x1), max(0, cb.y1), min(w, cb.x2), min(h, cb.y2)
+            bw, bh = x2 - x1, y2 - y1
+            if bw < 8 or bh < 8:
+                results[idx][y1:y2, x1:x2] = 1
+                if b_bin is not None:
+                    results[idx] = (results[idx] & (1 - b_bin)).astype(np.uint8)
+                continue
+            px = max(2, int(round(bw * context_pad_ratio)))
+            py = max(2, int(round(bh * context_pad_ratio)))
+            cx1, cy1, cx2, cy2 = max(0, x1 - px), max(0, y1 - py), min(w, x2 + px), min(h, y2 + py)
+            valid_entries.append((idx, x1, y1, x2, y2, cx1, cy1, cx2, cy2))
+            padded_crops.append(page_rgb[cy1:cy2, cx1:cx2])
+
+        neural_alphas = self._run_neural_crops(padded_crops)
+        for pos, (idx, x1, y1, x2, y2, cx1, cy1, cx2, cy2) in enumerate(valid_entries):
+            if neural_alphas is not None:
+                alpha_pad = cv2.resize(
+                    neural_alphas[pos], (cx2 - cx1, cy2 - cy1), interpolation=cv2.INTER_LINEAR
+                )
+                alpha_box = alpha_pad[y1 - cy1 : y2 - cy1, x1 - cx1 : x2 - cx1]
+                fg = (alpha_box >= 0.45).astype(np.uint8)
+                if int(np.sum(fg)) < int(0.05 * max(1, (x2 - x1) * (y2 - y1))):
+                    fg = self._grabcut_crop(page_rgb[y1:y2, x1:x2])
+            else:
+                fg = self._grabcut_crop(page_rgb[y1:y2, x1:x2])
+            results[idx][y1:y2, x1:x2] = fg
+            if b_bin is not None:
+                results[idx] = (results[idx] & (1 - b_bin)).astype(np.uint8)
+        return results
+
+    def segment_character_in_box(
+        self,
+        page_rgb: np.ndarray,
+        char_box: BoundingBox,
+        bubble_mask: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Extract clean character foreground mask `(H, W)` uint8 inside `char_box`."""
+        return self.segment_characters_batch(page_rgb, [char_box], bubble_mask=bubble_mask)[0]
